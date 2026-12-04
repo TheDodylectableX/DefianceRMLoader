@@ -111,5 +111,14 @@ namespace PatternScanner {
         int32_t Displacement = *reinterpret_cast<int32_t*> (InstructionAddress + DisplacementOffset);
         return InstructionAddress + InstructionSize + Displacement;
     }
+
+    // Checks that the bytes at Address match PatternString (Same syntax as FindPattern), Used to confirm an instruction's opcode is still what we expect before trusting a fixed offset inside a function.
+    // Example: MatchesAt(funcAddr + 0x16, "48 8B 05") before ReadRIPRelative(funcAddr + 0x16, 7, 3) so a recompiled build fails loudly instead of reading a garbage displacement.
+    inline bool MatchesAt(uintptr_t Address, const char* PatternString) {
+        std::vector<PatternByte> Pattern = ParsePattern(PatternString);
+        const uint8_t* Bytes = reinterpret_cast<const uint8_t*>(Address);
+        for (size_t i = 0; i < Pattern.size(); ++i) { if (!Pattern[i].isWildcard && Bytes[i] != Pattern[i].Value) return false; }
+        return true;
+    }
 }
 // -----------------------------------------------------------------------------

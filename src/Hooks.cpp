@@ -1,35 +1,53 @@
 // -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // We implement all MinHook-based function hooks that intercept the game's internal asset loading pipeline and redirect file reads to loosely stored files in the mods directory.
+// All offsets/RVAs below were reversed from game version 1.0.7 (defiance.exe) in IDA.
 // -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 // -- The Game's Asset Pipelines -------------------------------------------------------
 // ORIGINAL PIPELINE (Files stored in bigfile.x64.dat) - Handles formats such as: (.x64.DRM | .x64.VRM | .SMF | .MUL | .RAW | .BIN | .CFG | .SCH | etc.)
-//   128-slot queue (OriginalSlot array, Resolved at runtime via pattern scan), The original pipeline's read processor function drives the state machine.
-//   When state==0 and fileHandle==null; It calls fopen(slot+65, "rb") - The loose-file path we exploit for redirection, Hook_LoadEnqueue resets state=0 and nulls fileHandle after enqueue for any asset with a modded counterpart, Then Hook_FsOpen redirects the fopen call. (Works generically for all folders inside ther archive so no hardcoded prefix matching.)
+//   Asynchronous loads (sub_140085410 "LoadEnqueue", used for .x64.DRM/.x64.VRM etc.) are two-level:
+//     1. LoadEnqueue fills a 200-byte *queue slot* (128 slots at 0x1410AAF70, filename at +64) and looks the file up in the bigfile.
+//     2. It then calls sub_140184480 ("AsldEnqueue") which builds a separate 328-byte *ASLD request* (AsldRequest below) holding the FILE*, offset and size to read.
+//        sub_140184730 ("AsldProcess", run every tick) streams the request in 128KB chunks through the PacketThread; If the request's FILE* is null it fopen()s the request's
+//        own filename instead and fcloses it when done (openedByEngine=1) - That's the loose file path we exploit.
+//   Hook_AsldEnqueue: If a mod exists for the requested name it re-issues the request with FILE*=null, offset relative to the file and the mod's size; The engine then fopens
+//   the name, Hook_FsOpen redirects that fopen into the mods folder and the engine owns/closes the handle. Hook_AsldCancel translates cancellations for redirected requests
+//   (The engine cancels by the original archive (FILE*, offset, size) tuple which no longer matches a redirected request).
+//   Synchronous loads (sub_140085870 "SyncRead", sub_1400859E0 "LoadFileSync") build their request inline and read straight from the archive FILE*, So they're served from
+//   the mod file directly; LoadFileSync also allocates its buffer from the *mod's* size because the engine sizes it from the archive entry.
 //
-// REMASTER PIPELINE (Files stored in bigfilehd.dat) - Handles formats such as: (.SRM | .DDS | .TRACK | .LIGHT | etc.)
-//   Ring buffer (RingSlot array, resolved at runtime via pattern scan; 176 bytes/slot, 1024 slots, index & 0x3FF). The worker thread reads from archive FILE* at slot+24.
-//   Hook_RingEnqueue opens the modded asset via g_GameFopen, Swaps slot+24, Zeros offset/size, sSts fcloseFlag=1 (Engine closes handle via g_GameFclose).
-//   parityFlag (+336 on HDAssetObj) must be 1; The developers left the loose file path incomplete in the game's code. (Parity=0 causes the processor to discard data.)
+// REMASTER PIPELINE (Files stored in bigfilehd.dat) - Handles formats such as: (.DDS | .SRM | .LIGHT | .TRACK)
+//   sub_1400FA530 ("HDResolve") pushes a ring slot (RingSlot array, 176 bytes/slot, 1024 slots, index & 0x3FF) and the AsyncFileLoadThread worker (sub_1400F28C0) reads it:
+//     fseek(slot+24, slot+40) -> fread(slot+48 bytes, or the whole file when 0) -> slot+56 "HDParse" (sub_1400F9E80, worker thread) -> next tick slot+64 "HDFinalize" (sub_1400FA0B0, main thread).
+//     The engine fcloses slot+24 after finalize when slot+32 (fcloseFlag) is set.
+//   Hook_RingEnqueue opens the modded asset via g_GameFopen, Swaps slot+24, Sets offset=0/size=modSize and fcloseFlag=1 (Engine closes the handle via its own fclose).
+//   No other state needs touching: The parse/finalize callbacks don't care where the bytes came from.
+//
+// -- The .LIGHT Crash (Fixed) ------------------------------------------------------------
+//   Previous builds wrote 1 to a "parityFlag" byte at HDAssetObj+336 for every redirected asset. That field doesn't exist: +328 onward is a type-specific payload.
+//   For .light assets +336 is the head pointer of a pool allocator; HDParse calls alloc(asset+336, size) to keep a private copy of the file and the allocator dereferenced
+//   our 0x1 as a block pointer -> read at 0x1+0x20 = 0x21 -> NULL_CLASS_PTR_READ. (For DDS that byte is the low byte of the texture height and for SRM it's the "LOD0 loaded" flag;
+//   Both are overwritten by the engine before use, Which is why the bogus write only blew up on .light.) The write is gone and "Was this asset loaded from a mod?" is now tracked
+//   explicitly (g_HDRedirects) instead of being inferred from that byte.
 
 // -- Persistence ---------------------------------------------------------------
-//   Hook_SkinChange and Hook_CharInit (Both resolved via pattern scan) call InvalidateModdedCacheEntries() before the original to clear stale cache entries (parityFlag=0) while preserving correctly-loaded mod entries (parityFlag=1).
-//   Without this; HDResolve returns cached objects and bypasses Hook_RingEnqueue on skin change / level reload.
+//   Hook_SkinChange and Hook_CharInit (Both resolved via pattern scan) call InvalidateModdedCacheEntries() before the original to clear stale cache entries (Modded assets that were loaded
+//   from the archive, e.g. before the hooks were installed) while preserving entries that were loaded from the mod. Without this; HDResolve returns cached objects and bypasses Hook_RingEnqueue.
 
 // -- CRT Boundary Rule ---------------------------------------------------------
 //   Game has a statically linked CRT. (All FILE* objects must be opened and closed by the same heap)
-//   Use g_GameFopen (Resolved via pattern scan) to open and let the engine close via fcloseFlag=1 + g_GameFclose (Hardcoded RVA; See Patterns::GameFcloseRVA for why fopen could be scanned but fclose couldn't).
+//   Use g_GameFopen (Resolved via pattern scan) to open and let the engine close via fcloseFlag=1 + its own fclose.
 //   Never call GameFclose on a handle with fcloseFlag=1; That's a double-free (0xFEFEFEFE heap pattern -> FAST_FAIL_INVALID_ARG crash).
+//   Synchronous mod reads use Win32 (CreateFileW/ReadFile) directly since no FILE* ever reaches the engine there.
 
 // -- Startup Guard -------------------------------------------------------------
 //   g_HooksReady is false until HooksInstall() completes. Hook_FsOpen checks this flag and returns immediately if false. (Preventing crashes when common_fsopen fires during MH_Initialize before g_ModsDir is set up)
 
 // -- Update Resilience ----------------------------------------------------------
 //   All hooked functions are located at runtime via byte-pattern signatures (PatternScanner.h) instead of hardcoded RVAs so a game update that merely relocates code (The common case for patches) doesn't break the loader.
-//   Five supporting globals (OriginalSlot array, RingSlot array, CacheArr, CacheB listHead, fileCount) aren't functions and can't be scanned directly; They're derived by reading RIP-relative operands at known byte offsets inside functions we've already located (See DataOffsets:: near HooksInstall()).
-//   GameFclose (fclose) is the sole exception: It's a statically linked CRT function with a generic prologue shared by sibling file I/O functions and I couldn't find a unique signature so I made it a hardcoded RVA.
-
-// NOTE: The original pipeline is disabled via the "kOriginalPipelineEnabled" flag below hook HookInstall's helper functions due to crashing reasons I didn't look at yet - As for the remaster's pipeline currently it checks for DDS and SRM files as other stuff like LIGHT/TRACK are untested
+//   Supporting globals (RingSlot array, CacheArr, CacheB listHead, HD archive file count, ASLD queue head, bigfile descriptor, etc.) and a few helper functions aren't scanned directly; They're derived by reading
+//   RIP-relative operands at known byte offsets inside functions we've already located (See DataOffsets:: near HooksInstall()), Each one's opcode is verified first.
+//   GameFclose (fclose) is read from the "call fclose" inside AsldProcess and checked against fclose's prologue; The old hardcoded RVA is only a fallback.
 // -----------------------------------------------------------------------------
 
 #define WIN32_LEAN_AND_MEAN
@@ -37,8 +55,11 @@
 #include <MinHook.h>
 #include <cstdio>
 #include <string>
+#include <vector>
+#include <unordered_map>
 #include <filesystem>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include "Config.h"
 #include "Hooks.h"
@@ -56,87 +77,126 @@ static bool g_HooksReady = false;
 // ----------------
 #pragma pack(push, 1)
 
-// Original pipeline load queue slot (200 bytes each, 128 slots).
-// Base address resolved at runtime via pattern scan (see DataOffsets::OriginalSlotArrayOffset). Confirmed from LoadEnqueue decompile.
-struct OriginalSlot {
-    uint8_t  _pad0[40];     // +0   .. +39
-    uint64_t fileOffset;    // +40
-    uint64_t fileSize;      // +48
-    uint8_t  _pad1[4];      // +56  .. +59
-    int32_t  state;         // +60 | 0: free | 1: active | 2: waiting | 3: done
-    uint8_t  openedByUs;    // +64 | set to 1 by sub_140180BC0 after fopen
-    char     filename[135]; // +65 | fopen target we overwrite with mod path
-    FILE*    fileHandle;    // +200 null -> triggers fopen(filename)
+// Original pipeline ASLD request (328-byte pool nodes, singly-linked list sorted by priority; head resolved via DataOffsets::AsldListHeadOffset).
+// Built by sub_140184480 (AsldEnqueue) and inline by sub_140085870 (SyncRead), Driven by sub_140184730 (AsldProcess). Only the fields we read are named.
+struct AsldRequest {
+    AsldRequest* next;           // +0
+    int32_t      id;             // +8   | Unique per request; Used to tell a recycled node apart from the one we tracked
+    uint8_t      _pad0[12];      // +12 .. +23 (+16 = read cursor relative to offset)
+    int32_t      cancelled;      // +24  | 1 = cancel requested
+    uint8_t      _pad1[32];      // +28 .. +59 (bytes read, chunk size, staging buffer, etc.)
+    int32_t      state;          // +60  | 0: not started | 1: reading | 2: waiting on a chunk | 3: done
+    uint8_t      openedByEngine; // +64  | 1 = The processor fopen()ed fileName itself and will fclose it
+    char         fileName[131];  // +65  | fopen target when file == null
+    int32_t      priority;       // +196
+    FILE*        file;           // +200 | null -> processor fopens fileName
+    uint8_t      _pad2[8];       // +208 .. +215
+    int64_t      size;           // +216
+    int64_t      offset;         // +224
+    void*        doneCb;         // +232
+    void*        streamCb;       // +240 | Optional chunk consumer (e.g. the .x64.VRM parser)
+    void*        cancelCb;       // +248
+    void*        streamCtx;      // +256
+    void*        ctx;            // +264 | For LoadEnqueue: The queue slot
+    int32_t      memType;        // +272
+    uint8_t      _pad3[12];      // +276 .. +287
+    void*        dest;           // +288 | Destination buffer (allocated by the processor when no streamCb)
 };
 
-static_assert(offsetof(OriginalSlot, fileOffset)  == 40,  "OriginalSlot::fileOffset");
-static_assert(offsetof(OriginalSlot, fileSize)    == 48,  "OriginalSlot::fileSize");
-static_assert(offsetof(OriginalSlot, state)       == 60,  "OriginalSlot::state");
-static_assert(offsetof(OriginalSlot, openedByUs)  == 64,  "OriginalSlot::openedByUs");
-static_assert(offsetof(OriginalSlot, filename)    == 65,  "OriginalSlot::filename");
-static_assert(offsetof(OriginalSlot, fileHandle)  == 200, "OriginalSlot::fileHandle");
+static_assert(offsetof(AsldRequest, id)             == 8,   "AsldRequest::id");
+static_assert(offsetof(AsldRequest, cancelled)      == 24,  "AsldRequest::cancelled");
+static_assert(offsetof(AsldRequest, state)          == 60,  "AsldRequest::state");
+static_assert(offsetof(AsldRequest, openedByEngine) == 64,  "AsldRequest::openedByEngine");
+static_assert(offsetof(AsldRequest, fileName)       == 65,  "AsldRequest::fileName");
+static_assert(offsetof(AsldRequest, priority)       == 196, "AsldRequest::priority");
+static_assert(offsetof(AsldRequest, file)           == 200, "AsldRequest::file");
+static_assert(offsetof(AsldRequest, size)           == 216, "AsldRequest::size");
+static_assert(offsetof(AsldRequest, offset)         == 224, "AsldRequest::offset");
+static_assert(offsetof(AsldRequest, doneCb)         == 232, "AsldRequest::doneCb");
+static_assert(offsetof(AsldRequest, ctx)            == 264, "AsldRequest::ctx");
+static_assert(offsetof(AsldRequest, memType)        == 272, "AsldRequest::memType");
+static_assert(offsetof(AsldRequest, dest)           == 288, "AsldRequest::dest");
+
+// bigfile.x64.dat / bigfilehd.dat directory entry (24 bytes) as returned by the engine's lookup (sub_140002890).
+struct BigfileEntry {
+    uint64_t size;           // +0
+    uint64_t offset;         // +8
+    uint64_t compressedSize; // +16 | Always 0 in the shipped 1.0.7 archives
+};
+
+static_assert(sizeof(BigfileEntry) == 24, "BigfileEntry size");
 
 // HD ring buffer slot (176 bytes each, 1024 slots, index & 0x3FF).
 // Base address resolved at runtime via pattern scan (See DataOffsets::RingSlotArrayOffset).
 struct RingSlot {
-    uint8_t  _pad0[20];      // +0  .. +19
-    uint8_t  skipFlag;       // +20
+    uint8_t  _pad0[16];      // +0  .. +15 (+0 = Read buffer pool allocator)
+    int32_t  ringSeq;        // +16 | Sequence number returned by RingEnqueue
+    uint8_t  skipFlag;       // +20 | 1 = Cancelled; Worker skips the read, Tick calls cancelCb
     uint8_t  _pad1[3];       // +21 .. +23
-    FILE*    fileHandle;     // *(QWORD*)(v3+3) = +24 | archive FILE* (We swap this one)
-    uint8_t  fcloseFlag;     // +32 (1 = Cleanup CB calls fclose)
+    FILE*    fileHandle;     // +24 | Archive FILE* (Shared, Never closed) or a loose fopen()ed one (We swap this one)
+    uint8_t  fcloseFlag;     // +32 | 1 = Tick fcloses fileHandle after finalize
     uint8_t  _pad2[7];       // +33 .. +39
-    uint64_t fileOffset;     // *(QWORD*)(v3+5) = +40 | FileOffset (0 = Read from start)
-    uint64_t fileSize;       // *(QWORD*)(v3+6) = +48 | FileSize (0 = Auto-detect)
-    void*    callbackFn;     // *(QWORD*)(v3+7) = +56 | Processor callback
-    uint8_t  _pad3[16];      // +64 .. +79
-    int64_t  assetObjPtr;    // *(QWORD*)(v3+10) = +80
-    int64_t  readBufPtr;     // *(QWORD*)(v3+11) = +88
-    uint8_t  _pad4[8];       // +96 .. +103
+    uint64_t fileOffset;     // +40 | Seek target (0 = Read from start)
+    uint64_t fileSize;       // +48 | Bytes to read (0 = Worker measures the whole file)
+    void*    parseCb;        // +56 | HDParse (Worker thread)
+    void*    finalizeCb;     // +64 | HDFinalize (Main thread)
+    void*    cancelCb;       // +72
+    int64_t  assetObjPtr;    // +80
+    uint64_t readSize;       // +88 | Filled in by the worker
+    void*    readBuffer;     // +96 | Filled in by the worker
     uint8_t  completionFlag; // +104
     char     nameString[71]; // +105 .. +175
 };
 
+static_assert(offsetof(RingSlot, ringSeq)        == 16,  "RingSlot::ringSeq");
 static_assert(offsetof(RingSlot, skipFlag)       == 20,  "RingSlot::skipFlag");
 static_assert(offsetof(RingSlot, fileHandle)     == 24,  "RingSlot::fileHandle");
 static_assert(offsetof(RingSlot, fcloseFlag)     == 32,  "RingSlot::fcloseFlag");
 static_assert(offsetof(RingSlot, fileOffset)     == 40,  "RingSlot::fileOffset");
 static_assert(offsetof(RingSlot, fileSize)       == 48,  "RingSlot::fileSize");
-static_assert(offsetof(RingSlot, callbackFn)     == 56,  "RingSlot::callbackFn");
+static_assert(offsetof(RingSlot, parseCb)        == 56,  "RingSlot::parseCb");
+static_assert(offsetof(RingSlot, finalizeCb)     == 64,  "RingSlot::finalizeCb");
 static_assert(offsetof(RingSlot, assetObjPtr)    == 80,  "RingSlot::assetObjPtr");
-static_assert(offsetof(RingSlot, readBufPtr)     == 88,  "RingSlot::readBufPtr");
+static_assert(offsetof(RingSlot, readSize)       == 88,  "RingSlot::readSize");
+static_assert(offsetof(RingSlot, readBuffer)     == 96,  "RingSlot::readBuffer");
 static_assert(offsetof(RingSlot, completionFlag) == 104, "RingSlot::completionFlag");
 static_assert(offsetof(RingSlot, nameString)     == 105, "RingSlot::nameString");
 static_assert(sizeof(RingSlot)                   == 176, "RingSlot size");
 
-// HD asset object - Partial layout; Only fields we access.
-// NOTE: name was originally mapped at +64 (immediately after nextPtr) but HDResolve's decompile (sub_1400FA530) proves the engine writes and compares the name string at +68
-// Example: "v35[v28 + 68 - FileName] = *v35;" when populating a fresh cache entry and "v31 = j + 68" during Cache B lookup.
-// There's a 4-byte field between nextPtr and name that was never mapped; No idea what it contains so I left it as padding.
-// parityFlag stays pinned at it’s debugger-confirmed absolute offset (+336).
+// HD asset object (32592-byte pool objects) - Partial layout; Only fields we access.
+// Everything from +328 onward is a per-type payload written by HDParse/HDFinalize, Never write to it:
+//   DDS   : +328 u8 valid | +332 u32 width | +336 u32 height | +340 u32 mipCount | +344 u32 format | +360 pixel data ptr | +368 GPU texture
+//   SRM   : +328 i32 lodCount | +336 LOD[3] (10752 bytes each; First byte = "LOD loaded")
+//   LIGHT : +328 u8 parsedOk | +336 pool allocator {block*, size} holding a private copy of the file | +352 parsed light data
+//   TRACK : +328 pool allocator {block*, size} | +344 parsed comic book track data (comicbooktrack/*.track)
+enum HDAssetType : int32_t { HD_DDS = 0, HD_SRM = 1, HD_LIGHT = 2, HD_TRACK = 3 };
+
+// State values written to HDAssetObj::state by the engine.
+enum HDAssetState : int32_t { HD_FREE = 0, HD_QUEUED = 1, HD_PARSED = 2, HD_FAILED = 3, HD_READY = 4 };
+
 struct HDAssetObj {
-    int32_t  assetType;      // +0 | 0: DDS | 1: SRM | 3: X64.DRM | 2: LIGHT
-    int32_t  seqLoadId;      // +4
+    int32_t  assetType;      // +0  | HDAssetType
+    int32_t  seqLoadId;      // +4  | New value per load; 0 once the object is released to the pool
     int32_t  crc32Hash;      // +8
-    int32_t  hashIndex;      // +12
+    int32_t  hashIndex;      // +12 | Index into the bigfilehd.dat directory / CacheArr, -1 = Loose file
     int32_t  refCount;       // +16
-    int32_t  stateFlag;      // +20
+    int32_t  state;          // +20 | HDAssetState
     int32_t  ringDispatchId; // +24
-    uint8_t  _pad0[28];      // +28 .. +55
-    int64_t  nextPtr;        // +56 .. +63
-    uint8_t  _pad0b[4];      // +64 .. +67 | unmapped field; name doesn't start here
-    char     name[264];      // +68  .. +331
-    uint8_t  readinessFlag;  // +332 | Don't set it manually; Race with main thread
-    uint8_t  _pad1[3];       // +333 .. +335
-    uint8_t  parityFlag;     // +336 | 0: loose (discards) | 1: archive (accepted)
+    uint8_t  _pad0[20];      // +28 .. +47
+    int64_t  freeNext;       // +48 | Free list link (While released)
+    int64_t  nextPtr;        // +56 | "Cache B": List of every allocated object (Used for loose-file lookups)
+    uint8_t  _pad0b[4];      // +64 .. +67
+    char     name[260];      // +68 .. +327
+    uint8_t  payload[8];     // +328 | Per-type, see above
 };
 
 static_assert(offsetof(HDAssetObj, seqLoadId)     == 4,   "HDAssetObj::seqLoadId");
 static_assert(offsetof(HDAssetObj, crc32Hash)     == 8,   "HDAssetObj::crc32Hash");
 static_assert(offsetof(HDAssetObj, hashIndex)     == 12,  "HDAssetObj::hashIndex");
+static_assert(offsetof(HDAssetObj, state)         == 20,  "HDAssetObj::state");
 static_assert(offsetof(HDAssetObj, nextPtr)       == 56,  "HDAssetObj::nextPtr");
 static_assert(offsetof(HDAssetObj, name)          == 68,  "HDAssetObj::name");
-static_assert(offsetof(HDAssetObj, readinessFlag) == 332, "HDAssetObj::readinessFlag");
-static_assert(offsetof(HDAssetObj, parityFlag)    == 336, "HDAssetObj::parityFlag");
+static_assert(offsetof(HDAssetObj, payload)       == 328, "HDAssetObj::payload");
 
 #pragma pack(pop)
 
@@ -147,11 +207,15 @@ static fs::path g_ModsDir;
 // -- Resolved Data Addresses ---------------------------------------------------
 // Populated once in HooksInstall() by reading RIP-relative operands out of already pattern-scanned functions.
 // Zero until resolved; Every access site below guards against that rather than dereferencing a null/garbage pointer.
-static uintptr_t g_OriginalSlotArrayAddress = 0;
-static uintptr_t g_RingSlotArrayAddress     = 0;
-static uintptr_t g_CacheArrAddress          = 0;
-static uintptr_t g_CacheBListHeadAddress    = 0;
-static uintptr_t g_FileCountAddress         = 0;
+static uintptr_t g_RingSlotArrayAddress   = 0;
+static uintptr_t g_CacheArrAddress        = 0;
+static uintptr_t g_CacheBListHeadAddress  = 0;
+static uintptr_t g_HDFileCountAddress     = 0; // int32: bigfilehd.dat file count = number of CacheArr entries
+static uintptr_t g_AsldListHeadAddress    = 0; // AsldRequest* (Head of the pending original pipeline requests)
+static uintptr_t g_AsyncErrorAddress      = 0; // int32 (Set by AsldProcess when its fopen fails)
+static uintptr_t g_BigfileAddress         = 0; // bigfile.x64.dat descriptor (Passed to the lookup)
+static uintptr_t g_ArchiveFileAddress     = 0; // FILE* of bigfile.x64.dat
+static uintptr_t g_HDParseAddress         = 0; // sub_1400F9E80; Identifies ring slots that belong to HD assets
 
 // -- CRC-32/MPEG-2 -------------------------------------------------------------
 static uint32_t LOK_CRC32(const std::string& input) {
@@ -188,15 +252,20 @@ static fs::path FindModFile(const char* gameRelativePath) {
     if (p[0] != '\0' && p[1] == ':') return {};
     std::string normalized = NormalizePath(std::string(gameRelativePath));
     fs::path candidate = g_ModsDir / normalized;
-    if (fs::exists(candidate)) return candidate;
+    std::error_code ec;
+    if (fs::is_regular_file(candidate, ec)) return candidate;
     return {};
 }
 
-static void LogModLoad(const char* tag, const std::string& relKey, const fs::path& modPath) {
+static uint64_t ModFileSize(const fs::path& modPath) {
     std::error_code ec;
     uintmax_t size = fs::file_size(modPath, ec);
-    uint32_t  hash = LOK_CRC32(relKey);
-    Log("[%s] %-45s | size: %7llu bytes | crc32: 0x%08X\n", tag, relKey.c_str(), (unsigned long long)(ec ? 0 : size), hash);
+    return ec ? 0 : (uint64_t)size;
+}
+
+static void LogModLoad(const char* tag, const std::string& relKey, const fs::path& modPath) {
+    uint32_t hash = LOK_CRC32(relKey);
+    Log("[%s] %-45s | size: %7llu bytes | crc32: 0x%08X\n", tag, relKey.c_str(), (unsigned long long)ModFileSize(modPath), hash);
 }
 
 // -- Safe Memory Helpers -------------------------------------------------------
@@ -210,21 +279,17 @@ static bool TryGetAssetName(const HDAssetObj* obj, char* outBuf, size_t bufSize)
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-static bool TrySetParityFlag(HDAssetObj* obj) {
-    __try {
-        obj->parityFlag = 1;
-        return true;
-    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
-static uint8_t TryReadParityFlag(const HDAssetObj* obj) {
-    __try { return obj->parityFlag; } __except(EXCEPTION_EXECUTE_HANDLER) { return 0xFF; }
-}
-
-// Used only where the object pointer's validity isn't already established by the engine handing it to us live (example: raw cache-array/linked-list scans in InvalidateModdedCacheEntries)
-// RingEnqueue/ModelProcessor/TextureProcessor read assetType directly since their object pointers come straight from an active engine callback and are already trusted elsewhere in those hooks.
+// Used where the object pointer's validity isn't already established by the engine handing it to us live (example: raw cache-array/linked-list scans in InvalidateModdedCacheEntries)
 static int32_t TryReadAssetType(const HDAssetObj* obj) {
     __try { return obj->assetType; } __except(EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+static int32_t TryReadSeqLoadId(const HDAssetObj* obj) {
+    __try { return obj->seqLoadId; } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+static int32_t TryReadAssetState(const HDAssetObj* obj) {
+    __try { return obj->state; } __except(EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
 
 static __int64 TryReadOutputStructPtr(__int64 outputStruct) {
@@ -235,23 +300,19 @@ static uint32_t TryReadOutputStructSeqId(__int64 outputStruct) {
     __try { return *reinterpret_cast<uint32_t*>(outputStruct + 8); } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
-static uint32_t TryReadFileMagic(__int64 fileBuffer) {
-    __try { return *reinterpret_cast<uint32_t*>(fileBuffer); } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
-}
-
-// TrySwapRingSlotFile: Swaps the ring slot's FILE* to our mod file.
-// actualFileSize must be the real size of the mod file in bytes; We mustn't zero slot->fileSize because the buffer allocator (sub_1400F0310) uses it to set up the memory pool before fread.
-// Passing 0 causes it to receive the sentinel value 0x1 as its block pointer then dereference 0x1+0x20=0x21; That's the NULL_CLASS_PTR_READ crash seen with .light and other files.
-// fileOffset is zeroed because loose files start at byte 0 (Not an archive offset obviously).
-static FILE* TrySwapRingSlotFile(RingSlot* slot, FILE* newFile, uint64_t actualFileSize) {
+// TrySwapRingSlotFile: Swaps the ring slot's FILE* to our mod file and reports what was there before.
+// fileOffset is zeroed because loose files start at byte 0 (Not an archive offset obviously). fileSize gets the real size, 0 would also work (The worker measures the file when it's 0).
+// origWasEngineOwned tells the caller whether the previous handle was a loose fopen() the engine would have closed (fcloseFlag=1); The shared archive handle (fcloseFlag=0) must never be closed.
+static bool TrySwapRingSlotFile(RingSlot* slot, FILE* newFile, uint64_t actualFileSize, FILE** origFile, bool* origWasEngineOwned) {
     __try {
-        FILE* orig       = slot->fileHandle;
-        slot->fileHandle = newFile;
-        slot->fileOffset = 0;              // Loose File: Read from start
-        slot->fileSize   = actualFileSize; // Must be real size; 0 breaks allocator
-        slot->fcloseFlag = 1;              // Engine cleanup calls g_GameFclose on our handle
-        return orig;
-    } __except(EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+        *origFile           = slot->fileHandle;
+        *origWasEngineOwned = slot->fcloseFlag != 0;
+        slot->fileHandle    = newFile;
+        slot->fileOffset    = 0;              // Loose File: Read from start
+        slot->fileSize      = actualFileSize;
+        slot->fcloseFlag    = 1;              // Engine cleanup calls its own fclose on our handle
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 // Safely read the next pointer from a Cache B node (node+56).
@@ -264,67 +325,122 @@ static void TryUnlinkCacheBNode(__int64* prev, __int64* next, uintptr_t nextOffs
     __try { *reinterpret_cast<__int64**>(reinterpret_cast<char*>(prev) + nextOffset) = next; } __except(EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+// Finds the newest not-yet-started ASLD request matching what we just enqueued (Hook_AsldEnqueue). Returns null if nothing matches.
+static AsldRequest* TryFindPendingAsldRequest(void* doneCb, void* ctx, int32_t memType, int64_t offset, int64_t size) {
+    __try {
+        AsldRequest* best = nullptr;
+        for (AsldRequest* r = *reinterpret_cast<AsldRequest**>(g_AsldListHeadAddress); r; r = r->next) {
+            if (r->doneCb != doneCb || r->ctx != ctx || r->memType != memType) continue;
+            if (r->offset != offset || r->size != size || r->file != nullptr || r->state != 0 || r->cancelled) continue;
+            if (!best || r->id > best->id) best = r;
+        }
+        return best;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+// True if node is still queued as the same request (Pool nodes get recycled, the id tells them apart).
+static bool TryIsAsldRequestLive(const AsldRequest* node, int32_t id) {
+    __try {
+        for (const AsldRequest* r = *reinterpret_cast<AsldRequest**>(g_AsldListHeadAddress); r; r = r->next) { if (r == node) return r->id == id; }
+        return false;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool TryReadAsldTuple(const AsldRequest* node, FILE** file, int64_t* offset, int64_t* size) {
+    __try {
+        *file   = node->file;
+        *offset = node->offset;
+        *size   = node->size;
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // -- Game fopen/fclose ---------------------------------------------------------
 // g_GameFopen is resolved via byte-pattern scan in HooksInstall() (the "fopen" CRT stub jumping into common_fsopen).
-// g_GameFclose has no reliable unique signature and is pinned to a hardcoded RVA instead. See Patterns::GameFcloseRVA below.
+// g_GameFclose is read from the "call fclose" inside AsldProcess (See DataOffsets::GameFcloseCallOffset), Falling back to Patterns::GameFcloseRVA.
 typedef FILE*(__cdecl* PFN_GameFopen) (const char* path, const char* mode);
 typedef int  (__cdecl* PFN_GameFclose)(FILE* stream);
 static  PFN_GameFopen  g_GameFopen  = nullptr;
 static  PFN_GameFclose g_GameFclose = nullptr;
 
-// GameFclose: Only call this for FILE* handles that aren't tracked by the engine's cleanup callback (example: fcloseFlag=0 handles).
-// With fcloseFlag=1 the engine calls g_GameFclose via its cleanup callback automatically; Calling this separately would double-close and corrupt the heap.
+// GameFclose: Only call this for FILE* handles that aren't tracked by the engine's cleanup (example: fcloseFlag=0 handles, or an engine-owned handle we just replaced).
+// With fcloseFlag=1 the engine calls its fclose automatically; Calling this separately would double-close and corrupt the heap.
 static void GameFclose(FILE* fp) { if (fp && g_GameFclose) g_GameFclose(fp); }
 
-// -- HD Swap Table -------------------------------------------------------------
-static CRITICAL_SECTION g_SwapLock;
-struct SwapEntry { __int64 assetObjPtr; FILE* fp; };
-static SwapEntry g_SwapTable[64];
-static int       g_SwapCount = 0;
+// -- Engine helpers (Resolved like the data addresses above) -------------------
+typedef const BigfileEntry* (__fastcall* PFN_BigfileLookup)(void* bigfile, const char* name);                        // sub_140002890
+typedef void*               (__fastcall* PFN_EngineAlloc)(uint64_t size, uint8_t memType, void* unused, int heap);  // sub_14008EE00
+typedef char                (__fastcall* PFN_AsldProcess)(__int64 a1, __int64 a2, __int64 a3);                     // sub_140184730 (Arguments unused)
+static PFN_BigfileLookup g_BigfileLookup = nullptr;
+static PFN_EngineAlloc   g_EngineAlloc   = nullptr;
+static PFN_AsldProcess   g_AsldProcess   = nullptr;
 
-static void RegisterSwap(__int64 assetObjPtr, FILE* fp) {
-    // NOTE: with fcloseFlag=1 the engine's cleanup callback owns the FILE* lifecycle and calls g_GameFclose automatically.
-    // We mustn't call GameFclose here because that would double-close the handle and corrupt the heap (Use-after-free → 0xFEFEFEFE → FAST_FAIL_INVALID_ARG crash).
-    // The swap table is now diagnostic-only: we track asset ptrs but don't manage FILE* lifetimes ourselves.
-    EnterCriticalSection(&g_SwapLock);
-    for (int i = 0; i < g_SwapCount; ++i) {
-        if (g_SwapTable[i].assetObjPtr == assetObjPtr) {
-            g_SwapTable[i].fp = fp; // Update pointer for diagnostics only, No close.
-            LeaveCriticalSection(&g_SwapLock);
-            return;
-        }
-    }
-    if (g_SwapCount < 64) g_SwapTable[g_SwapCount++] = { assetObjPtr, fp };
-    LeaveCriticalSection(&g_SwapLock);
+static const BigfileEntry* LookupArchiveEntry(const char* name) {
+    if (!g_BigfileLookup || !g_BigfileAddress) return nullptr;
+    return g_BigfileLookup(reinterpret_cast<void*>(g_BigfileAddress), name);
 }
 
-static void RemoveSwap(__int64 assetObjPtr) {
-    EnterCriticalSection(&g_SwapLock);
-    for (int i = 0; i < g_SwapCount; ++i) {
-        if (g_SwapTable[i].assetObjPtr == assetObjPtr) {
-            g_SwapTable[i] = g_SwapTable[--g_SwapCount];
-            break;
-        }
-    }
-    LeaveCriticalSection(&g_SwapLock);
+static FILE* ArchiveFile() { return g_ArchiveFileAddress ? *reinterpret_cast<FILE**>(g_ArchiveFileAddress) : nullptr; }
+
+// -- HD Redirect Registry ------------------------------------------------------
+// Which HD asset objects currently hold data that came from a mod. Keyed by object pointer, valued by the seqLoadId it was redirected for (Objects are pooled and reused, A new load gets a new seqLoadId).
+static CRITICAL_SECTION g_HDLock;
+static std::unordered_map<const HDAssetObj*, int32_t> g_HDRedirects;
+
+static void MarkHDRedirected(const HDAssetObj* obj, int32_t seqLoadId) {
+    EnterCriticalSection(&g_HDLock);
+    g_HDRedirects[obj] = seqLoadId;
+    LeaveCriticalSection(&g_HDLock);
+}
+
+static bool IsHDRedirected(const HDAssetObj* obj) {
+    int32_t seq = TryReadSeqLoadId(obj);
+    if (seq == 0) return false;
+    EnterCriticalSection(&g_HDLock);
+    auto it = g_HDRedirects.find(obj);
+    bool redirected = (it != g_HDRedirects.end() && it->second == seq);
+    LeaveCriticalSection(&g_HDLock);
+    return redirected;
+}
+
+// -- ASLD Redirect Registry ------------------------------------------------------
+// Original pipeline requests we re-issued against a mod file. The engine cancels requests by the tuple it originally passed (archive FILE*, archive offset, archive size, ...)
+// So we remember that tuple and the node we created in its place; Hook_AsldCancel translates it.
+struct AsldRedirect {
+    int64_t      origOffset;
+    int64_t      origSize;
+    void*        doneCb;
+    void*        ctx;
+    int32_t      memType;
+    AsldRequest* node;
+    int32_t      nodeId;
+};
+
+static CRITICAL_SECTION          g_AsldLock;
+static std::vector<AsldRedirect> g_AsldRedirects;
+
+// Drops entries whose request has finished (Node returned to the pool or recycled). Caller holds g_AsldLock.
+static void PruneAsldRedirects() {
+    g_AsldRedirects.erase(std::remove_if(g_AsldRedirects.begin(), g_AsldRedirects.end(), [](const AsldRedirect& r) { return !TryIsAsldRequestLive(r.node, r.nodeId); }), g_AsldRedirects.end());
 }
 
 // -- Cache A Invalidation ------------------------------------------------------
 // Clears Cache A entries for modded assets so that the next HDResolve call does a fresh lookup that goes all the way through to the ring buffer.
 // Without this, Skin changes and level reloads return the cached asset object and skip Hook_RingEnqueue entirely; Mods stop applying after first load.
 static void InvalidateModdedCacheEntries() {
-    // Strategy: Only invalidate cache entries for modded assets that have parityFlag=0 (Loaded from archive and not from our mod file).
-    // If an asset already has parityFlag=1 it was loaded from our mod and is correct so we leave it alone.
-    // This prevents the skin change menu from repeatedly clearing correctly-loaded mod assets and falling back to archive data.
-    // We also re-ensure parityFlag=1 on any cached mod asset that has it set already, so it survives any engine attempts to reset it.
+    // Strategy: Only invalidate cache entries for modded assets that were NOT loaded from the mod (Loaded from the archive, e.g. before the hooks were installed).
+    // Assets we redirected ourselves (g_HDRedirects) are correct already so we leave them alone, This prevents the skin change menu from repeatedly clearing correctly-loaded mod assets.
 
     // Addresses failed to resolve at startup; HooksInstall() already logged this. Skip silently rather than dereferencing a null or garbage pointer on every skin change / level load.
-    if (!g_CacheArrAddress || !g_CacheBListHeadAddress || !g_FileCountAddress) { return; }
+    if (!g_CacheArrAddress || !g_CacheBListHeadAddress || !g_HDFileCountAddress) { return; }
 
-    int       fileCount = *reinterpret_cast<int*>(g_FileCountAddress);
+    // CacheArr has one slot per bigfilehd.dat entry (Indexed by HDAssetObj::hashIndex), So that's the bound.
+    // Previous builds used the engine's allocated-asset-object counter here, Which is usually far smaller, So modded assets with a
+    // higher archive index kept their stale cache entry across skin changes and level reloads.
+    int       fileCount = *reinterpret_cast<int*>(g_HDFileCountAddress);
     uint64_t* cacheArr  = *reinterpret_cast<uint64_t**>(g_CacheArrAddress);
     int cleared         = 0;
-    int reinforced      = 0;
+    int kept            = 0;
 
     // -- Cache A ---------------------------------------------------------------
     if (cacheArr && fileCount > 0 && fileCount <= 100000) {
@@ -334,17 +450,15 @@ static void InvalidateModdedCacheEntries() {
 
             auto* assetObj = reinterpret_cast<HDAssetObj*>(obj);
 
-            // DDS/SRM only for this release; See the Release Scope note at the top of the file. -1 (unreadable) is skipped along with it.
             int32_t assetType = TryReadAssetType(assetObj);
-            if (assetType != 0 && assetType != 1) continue;
+            if (assetType < HD_DDS || assetType > HD_TRACK) continue; // -1 (Unreadable) is skipped along with it
 
             char name[sizeof(HDAssetObj::name)] = {};
             if (!TryGetAssetName(assetObj, name, sizeof(name))) continue;
             if (FindModFile(name).empty()) continue;
 
-            uint8_t parity = TryReadParityFlag(assetObj);
-            if (parity == 1) { reinforced++; } // Already loaded from mod; Leave the cache intact, Just reinforce.
-            else { // Loaded from archive (parity=0); Clear so next resolve goes through ring buffer and gets our modded file.
+            if (IsHDRedirected(assetObj)) { kept++; } // Already loaded from mod; Leave the cache intact.
+            else { // Loaded from archive; Clear so next resolve goes through ring buffer and gets our modded file.
                 cacheArr[i] = 0;
                 cleared++;
             }
@@ -361,15 +475,13 @@ static void InvalidateModdedCacheEntries() {
             char name[sizeof(HDAssetObj::name)] = {};
             auto* assetObj = reinterpret_cast<HDAssetObj*>(curr);
 
-            // DDS/SRM only for this release; Same scope limit as Cache A above.
             int32_t assetType = TryReadAssetType(assetObj);
-            bool typeSupported = (assetType == 0 || assetType == 1);
+            bool typeSupported = (assetType >= HD_DDS && assetType <= HD_TRACK);
 
             if (typeSupported
                 && TryGetAssetName(assetObj, name, sizeof(name))
                 && !FindModFile(name).empty()) {
-                uint8_t parity = TryReadParityFlag(assetObj);
-                if (parity == 0) { // Loaded from archive; Unlink from Cache B
+                if (!IsHDRedirected(assetObj)) { // Loaded from archive; Unlink from Cache B
                     if (prev) TryUnlinkCacheBNode(prev, next, 56);
                     else *listHead = next;
                     if (cacheArr && fileCount > 0) {
@@ -379,39 +491,41 @@ static void InvalidateModdedCacheEntries() {
                     cleared++;
                     curr = next;
                     continue;
-                } else { reinforced++; }
+                } else { kept++; }
             }
             prev = curr;
             curr = next;
         }
     }
-    if ((cleared > 0 || reinforced > 0) && g_Config.verboseLogging) Log("[MOD] Cache: Cleared %d stale and kept %d valid mod entries\n", cleared, reinforced);
+    if ((cleared > 0 || kept > 0) && g_Config.verboseLogging) Log("[MOD] Cache: Cleared %d stale and kept %d valid mod entries\n", cleared, kept);
 }
 
 // -- Trampoline typedefs -------------------------------------------------------
-typedef __int64(__fastcall* PFN_LoadEnqueue)(const char* a1, char a2, __int64 a3, __int64 a4, __int64 a5, uint64_t* a6, int a7, __int64 a8, __int64 a9, __int64 a10, int a11);
-typedef char(__fastcall* PFN_OrigReadProcessor)(__int64 a1, __int64 a2, __int64 a3); // Original pipeline read processor state machine.
+typedef __int64(__fastcall* PFN_AsldEnqueue)(FILE* file, __int64 offset, __int64 size, void* doneCb, void* ctx, int priority, int memType, __int64 unused, const char* name, void* streamCb, void* streamCtx, void* cancelCb);
+typedef void   (__fastcall* PFN_AsldCancel)(FILE* file, __int64 offset, __int64 size, void* doneCb, void* ctx, int memType);
+typedef char   (__fastcall* PFN_SyncRead)(const char* name, void* dest, __int64 size, __int64 offset);
+typedef void*  (__fastcall* PFN_LoadFileSync)(const char* name, uint8_t memType);
 typedef __int64(__fastcall* PFN_HDResolve)(__int64 outputStruct, char* baseName, int assetType);
-typedef __int64(__fastcall* PFN_ModelProcessor)(__int64 fileBuffer, __int64 a2, int* assetObj);
-typedef __int64(__fastcall* PFN_TextureProcessor)(__int64 fileBuffer, __int64 a2, int* assetObj);
+typedef __int64(__fastcall* PFN_HDFinalize)(__int64 fileBuffer, __int64 fileSize, HDAssetObj* assetObj);
 typedef __int64(__fastcall* PFN_RingEnqueue)(__int64 a1);
-typedef __int64(__fastcall* PFN_FsOpen)(char* FileName, void* Mode);
+typedef FILE*  (__cdecl*    PFN_FsOpen)(const char* FileName, const char* Mode, int ShFlag);
 typedef __int64(__fastcall* PFN_SkinChange)(__int64 a1, __int64 a2);                 // Skin Change / Hot Reload. Zeros scene graph and calls char loader.
 typedef __int64(__fastcall* PFN_CharInit)(__int64 a1, __int64 a2, __int64 a3);       // Character Initialization. Called on first load and level reload.
 typedef HANDLE(WINAPI* PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 typedef HANDLE(WINAPI* PFN_CreateFileA)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 
-static PFN_LoadEnqueue       g_OrigLoadEnqueue       = nullptr;
-static PFN_OrigReadProcessor g_OrigOrigReadProcessor = nullptr;
-static PFN_HDResolve         g_OrigHDResolve         = nullptr;
-static PFN_ModelProcessor    g_OrigModelProcessor    = nullptr;
-static PFN_TextureProcessor  g_OrigTextureProcessor  = nullptr;
-static PFN_RingEnqueue       g_OrigRingEnqueue       = nullptr;
-static PFN_FsOpen            g_OrigFsOpen            = nullptr;
-static PFN_SkinChange        g_OrigSkinChange        = nullptr;
-static PFN_CharInit          g_OrigCharInit          = nullptr;
-static PFN_CreateFileW       g_OrigCreateFileW       = nullptr;
-static PFN_CreateFileA       g_OrigCreateFileA       = nullptr;
+static PFN_AsldEnqueue  g_OrigAsldEnqueue  = nullptr;
+static PFN_AsldCancel   g_OrigAsldCancel   = nullptr;
+static PFN_SyncRead     g_OrigSyncRead     = nullptr;
+static PFN_LoadFileSync g_OrigLoadFileSync = nullptr;
+static PFN_HDResolve    g_OrigHDResolve    = nullptr;
+static PFN_HDFinalize   g_OrigHDFinalize   = nullptr;
+static PFN_RingEnqueue  g_OrigRingEnqueue  = nullptr;
+static PFN_FsOpen       g_OrigFsOpen       = nullptr;
+static PFN_SkinChange   g_OrigSkinChange   = nullptr;
+static PFN_CharInit     g_OrigCharInit     = nullptr;
+static PFN_CreateFileW  g_OrigCreateFileW  = nullptr;
+static PFN_CreateFileA  g_OrigCreateFileA  = nullptr;
 
 // -- Hook: CreateFileW/A (diagnostic) -----------------------------------------
 static HANDLE WINAPI Hook_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurity, DWORD dwCreation, DWORD dwFlags, HANDLE hTemplate) {
@@ -430,71 +544,186 @@ static HANDLE WINAPI Hook_CreateFileA(
     return g_OrigCreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurity, dwCreation, dwFlags, hTemplate);
 }
 
-// -- Hook: sub_1400839D0 (Original Pipeline Enqueuer) -------------------------
-//   The engine writes the archive FILE* handle into the slot during enqueue.
-//   The original pipeline's read processor only calls fopen(slot+65) when slot+200 (fileHandle) is null.
-//   Hook_FsOpen already intercepts that fopen and redirects to the mods folder so if a mod exists for this asset then
-//   We intercept BEFORE the original enqueuer runs and temporarily patch the slot array so the slot that's about to be allocated starts with fileHandle=null.
-//   The original enqueuer then writes a null handle and the read processor takes the fopen branch.
+// -- Hook: sub_140184480 (Original Pipeline ASLD Enqueue) ----------------------
+// Every asynchronous original-pipeline read goes through here (LoadEnqueue for .x64.DRM/.x64.VRM etc., plus a few streaming readers).
+// For reads from bigfile.x64.dat whose name has a modded counterpart we re-issue the request as a loose read:
+//   file = null       -> AsldProcess fopen()s the request's own filename (Copied from "name"), Hook_FsOpen redirects that into mods/, And the engine fcloses it when done.
+//   offset            -> Made relative to the start of the file (Archive offset - entry offset), So partial/streamed reads keep working.
+//   size              -> The mod's size for whole-file reads; Partial reads keep their size and must fit inside the mod file.
+// Destination buffers are allocated by AsldProcess from the request's size, And .x64.VRM uses a streaming parser, So a mod that's a different size than the original is fine here.
+static __int64 __fastcall Hook_AsldEnqueue(FILE* file, __int64 offset, __int64 size, void* doneCb, void* ctx, int priority, int memType, __int64 unused, const char* name, void* streamCb, void* streamCtx, void* cancelCb) {
+    if (!g_HooksReady || !name || !*name || !file || file != ArchiveFile()) return g_OrigAsldEnqueue(file, offset, size, doneCb, ctx, priority, memType, unused, name, streamCb, streamCtx, cancelCb);
 
-//   Since we don't know which slot will be allocated, We instead store the filename and intercept the fopen in Hook_FsOpen which already works.
-//   The only change needed is to ensure the read processor sees fileHandle=null.
-
-//   From the decompiled function: The enqueuer allocates a slot from the 128-slot array and writes the archive FILE* into slot+200.
-//   We scan for the freshly allocated slot AFTER the call (state will be 1, filename matches) and null slot+200 immediately.
-//   The read processor runs later and sees null - fopen. Hook_FsOpen redirects the fopen to our mod file. Clean, no mid-read nulling.
-static __int64 __fastcall Hook_LoadEnqueue(const char* a1, char a2, __int64 a3, __int64 a4, __int64 a5, uint64_t* a6, int a7, __int64 a8, __int64 a9, __int64 a10, int a11) {
-    if (a1 && *a1 && g_Config.verboseLogging && g_Config.logAllFiles) Log("[TRACE] LoadEnqueue: \"%s\"\n", a1);
-
-    __int64 result = g_OrigLoadEnqueue(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
-
-    if (!a1 || !*a1) return result;
-
-    // Only bother scanning if a mod exists for this file
-    fs::path modFile = FindModFile(a1);
-    if (modFile.empty()) return result;
-
-    if (!g_OriginalSlotArrayAddress) return result; // Address failed to resolve at startup
-
-    // Scan slots for the one just allocated (state==1, filename matches a1)
-    auto* slots = reinterpret_cast<OriginalSlot*>(g_OriginalSlotArrayAddress);
-
-    for (int i = 0; i < 128; i++) {
-        OriginalSlot& slot = slots[i];
-        if (slot.state != 1) continue;
-        if (_stricmp(slot.filename, a1) != 0) continue;
-
-        // Found it. To force the fopen path in the read processor we need: state == 0 (the fopen branch checks !state) | fileHandle == null (Or else it takes the archive read path)
-        // Reset both. The read processor will then call fopen(slot.filename), Hook_FsOpen redirects to our mod file, engine manages the rest.
-        slot.fileHandle = nullptr;
-        slot.state      = 0;
-        LogModLoad("MOD ORIG", NormalizePath(std::string(a1)), modFile);
-        Log("[MOD] ORIG slot %d reset for fopen redirect: \"%s\"\n", i, a1);
-        break;
+    fs::path modFile = FindModFile(name);
+    if (modFile.empty()) {
+        if (g_Config.verboseLogging && g_Config.logAllFiles) Log("[TRACE] AsldEnqueue: \"%s\" | offset: %lld | size: %lld\n", name, (long long)offset, (long long)size);
+        return g_OrigAsldEnqueue(file, offset, size, doneCb, ctx, priority, memType, unused, name, streamCb, streamCtx, cancelCb);
     }
+
+    const BigfileEntry* entry = LookupArchiveEntry(name);
+    uint64_t modSize = ModFileSize(modFile);
+    if (!entry || modSize == 0) {
+        Log("[MOD] ORIG: \"%s\" has a mod but %s; Loading the original instead\n", name, entry ? "the mod file is empty/unreadable" : "it isn't in bigfile.x64.dat");
+        return g_OrigAsldEnqueue(file, offset, size, doneCb, ctx, priority, memType, unused, name, streamCb, streamCtx, cancelCb);
+    }
+
+    const int64_t relOffset = offset - (int64_t)entry->offset;
+    const bool    wholeFile = (relOffset == 0 && (uint64_t)size == entry->size);
+    const int64_t newSize   = wholeFile ? (int64_t)modSize : size;
+    if (relOffset < 0 || newSize <= 0 || (uint64_t)(relOffset + newSize) > modSize) {
+        Log("[MOD] ORIG: Partial read of \"%s\" (offset %lld, size %lld) falls outside the mod file (%llu bytes); Loading the original instead\n", name, (long long)relOffset, (long long)size, (unsigned long long)modSize);
+        return g_OrigAsldEnqueue(file, offset, size, doneCb, ctx, priority, memType, unused, name, streamCb, streamCtx, cancelCb);
+    }
+
+    __int64 result = g_OrigAsldEnqueue(nullptr, relOffset, newSize, doneCb, ctx, priority, memType, unused, name, streamCb, streamCtx, cancelCb);
+
+    // Remember the request so a later cancellation by its original tuple can find it.
+    EnterCriticalSection(&g_AsldLock);
+    PruneAsldRedirects();
+    if (AsldRequest* node = TryFindPendingAsldRequest(doneCb, ctx, memType, relOffset, newSize)) g_AsldRedirects.push_back({ offset, size, doneCb, ctx, memType, node, node->id });
+    else Log("[MOD] ORIG: Couldn't locate the redirected request for \"%s\"; Cancelling it won't work\n", name);
+    LeaveCriticalSection(&g_AsldLock);
+
+    if (wholeFile) LogModLoad("MOD ORIG", NormalizePath(std::string(name)), modFile);
+    if (g_Config.verboseLogging) Log("[MOD] ORIG Redirected: \"%s\" -> \"%s\" | offset: %lld | size: %lld (Archive: %llu)\n", name, modFile.string().c_str(), (long long)relOffset, (long long)newSize, (unsigned long long)entry->size);
     return result;
 }
 
-// -- Hook: sub_140180BC0 (Original Pipeline Read Processor) -------------------
-// Passthrough only. File redirection is handled entirely by Hook_LoadEnqueue (Nulls the archive handle at allocation time) and Hook_FsOpen (redirects the resulting fopen call to the mod file).
-// No slot modification here; Modifying the slot mid-read caused FAST_FAIL_INVALID_ARG crashes because the state==1 read path tries to use slot->fileHandle immediately.
-static char __fastcall Hook_OrigReadProcessor(__int64 a1, __int64 a2, __int64 a3) { return g_OrigOrigReadProcessor(a1, a2, a3); }
+// -- Hook: sub_140184DA0 (Original Pipeline ASLD Cancel) -----------------------
+// The engine cancels with the tuple it originally enqueued (Archive FILE*, archive offset, archive size, ...). For requests we redirected that tuple no longer exists,
+// So after the normal cancel we look up the redirect and cancel the request we actually created with its current (FILE*, offset, size).
+static void __fastcall Hook_AsldCancel(FILE* file, __int64 offset, __int64 size, void* doneCb, void* ctx, int memType) {
+    g_OrigAsldCancel(file, offset, size, doneCb, ctx, memType);
+    if (!g_HooksReady || !file || file != ArchiveFile()) return;
 
-// -- Hook: sub_1400F0600 (HD ring buffer enqueuer) -----------------------------
+    EnterCriticalSection(&g_AsldLock);
+    for (auto it = g_AsldRedirects.begin(); it != g_AsldRedirects.end();) {
+        if (it->origOffset != offset || it->origSize != size || it->doneCb != doneCb || it->ctx != ctx || it->memType != memType) { ++it; continue; }
+
+        FILE*   nodeFile   = nullptr;
+        int64_t nodeOffset = 0, nodeSize = 0;
+        if (TryIsAsldRequestLive(it->node, it->nodeId) && TryReadAsldTuple(it->node, &nodeFile, &nodeOffset, &nodeSize)) {
+            g_OrigAsldCancel(nodeFile, nodeOffset, nodeSize, doneCb, ctx, memType);
+            if (g_Config.verboseLogging) Log("[MOD] ORIG Cancelled redirected request #%d\n", it->nodeId);
+        }
+        it = g_AsldRedirects.erase(it);
+    }
+    LeaveCriticalSection(&g_AsldLock);
+}
+
+// -- Synchronous Original Pipeline Reads -----------------------------------------
+// Reads [offset, offset + size) of a mod file into dest via Win32 (No FILE* crosses the CRT boundary). Bytes past the end of the mod file are zero-filled.
+static bool ReadModFile(const fs::path& modPath, uint64_t offset, void* dest, uint64_t size, uint64_t* bytesRead) {
+    *bytesRead = 0;
+    HANDLE h = CreateFileW(modPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER pos; pos.QuadPart = (LONGLONG)offset;
+    bool ok = SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) != FALSE;
+    auto* out = static_cast<uint8_t*>(dest);
+    while (ok && *bytesRead < size) {
+        DWORD chunk = (DWORD)std::min<uint64_t>(size - *bytesRead, 1u << 30);
+        DWORD got   = 0;
+        if (!ReadFile(h, out + *bytesRead, chunk, &got, nullptr)) { ok = false; break; }
+        if (got == 0) break; // EOF
+        *bytesRead += got;
+    }
+    CloseHandle(h);
+    if (ok && *bytesRead < size) memset(out + *bytesRead, 0, (size_t)(size - *bytesRead));
+    return ok;
+}
+
+// The engine's synchronous read pumps AsldProcess until the whole async queue is empty before returning; Keep that behaviour so callers relying on it don't notice we skipped the archive.
+// Stops early if AsldProcess flags an async error (A failed fopen); The next tick raises the engine's own "Async load error." for it.
+static void DrainAsyncQueue() {
+    if (!g_AsldProcess || !g_AsldListHeadAddress || !g_AsyncErrorAddress) return;
+    while (*reinterpret_cast<void**>(g_AsldListHeadAddress) && !*reinterpret_cast<int32_t*>(g_AsyncErrorAddress)) g_AsldProcess(0, 0, 0);
+}
+
+// -- Hook: sub_140085870 (Original Pipeline Synchronous Read) -------------------
+// (name, dest, size, offset): Reads size bytes (Whole file when size <= 0) starting offset bytes into the file. The caller owns dest, So for whole-file reads we can't exceed the
+// archive entry's size (That's what callers allocate for); Larger mods are truncated here with a warning. LoadFileSync (below) is the common caller and isn't limited by this.
+static char __fastcall Hook_SyncRead(const char* name, void* dest, __int64 size, __int64 offset) {
+    if (!g_HooksReady || !name || !*name || !dest) return g_OrigSyncRead(name, dest, size, offset);
+
+    fs::path modFile = FindModFile(name);
+    if (modFile.empty()) {
+        if (g_Config.verboseLogging && g_Config.logAllFiles) Log("[TRACE] SyncRead: \"%s\"\n", name);
+        return g_OrigSyncRead(name, dest, size, offset);
+    }
+
+    const BigfileEntry* entry = LookupArchiveEntry(name);
+    uint64_t modSize = ModFileSize(modFile);
+    if (!entry || modSize == 0) return g_OrigSyncRead(name, dest, size, offset);
+
+    uint64_t readSize = (uint64_t)size;
+    if (size <= 0) {
+        readSize = std::min<uint64_t>(modSize, entry->size);
+        if (modSize > entry->size) Log("[MOD] SYNC: \"%s\" is larger than the original (%llu > %llu bytes) and this loader can't grow its buffer; Truncated!\n", name, (unsigned long long)modSize, (unsigned long long)entry->size);
+    }
+    else if (offset == 0 && (uint64_t)size == entry->size && modSize != entry->size) {
+        Log("[MOD] SYNC: \"%s\" is %llu bytes but this loader reads exactly the original's %llu bytes; Keep this file the same size as the original!\n", name, (unsigned long long)modSize, (unsigned long long)entry->size);
+    }
+
+    uint64_t got = 0;
+    if (!ReadModFile(modFile, (uint64_t)std::max<__int64>(offset, 0), dest, readSize, &got)) {
+        Log("[MOD] SYNC: Failed to read \"%s\"; Loading the original instead\n", modFile.string().c_str());
+        return g_OrigSyncRead(name, dest, size, offset);
+    }
+    if (got < readSize) Log("[MOD] SYNC: \"%s\" ended early (%llu of %llu bytes), Zero-filled the rest\n", name, (unsigned long long)got, (unsigned long long)readSize);
+
+    if (offset == 0) LogModLoad("MOD SYNC", NormalizePath(std::string(name)), modFile);
+    DrainAsyncQueue();
+    return 1;
+}
+
+// -- Hook: sub_1400859E0 (Original Pipeline LoadFileSync) -----------------------
+// (name, memType) -> Buffer: The engine allocates round_up(archiveSize, 2048) bytes and reads the whole file into it. We allocate from the mod's size with the engine's own allocator
+// (Same heap/memType, So the engine frees it normally) and fill it from the mod file.
+static void* __fastcall Hook_LoadFileSync(const char* name, uint8_t memType) {
+    if (!g_HooksReady || !name || !*name || !g_EngineAlloc) return g_OrigLoadFileSync(name, memType);
+
+    fs::path modFile = FindModFile(name);
+    if (modFile.empty()) return g_OrigLoadFileSync(name, memType);
+
+    uint64_t modSize = ModFileSize(modFile);
+    if (modSize == 0) return g_OrigLoadFileSync(name, memType);
+
+    void* buffer = g_EngineAlloc((modSize + 2047) & ~2047ull, memType, nullptr, 0);
+    if (!buffer) {
+        Log("[MOD] SYNC: Engine allocation of %llu bytes failed for \"%s\"; Loading the original instead\n", (unsigned long long)modSize, name);
+        return g_OrigLoadFileSync(name, memType);
+    }
+
+    uint64_t got = 0;
+    if (!ReadModFile(modFile, 0, buffer, modSize, &got)) {
+        // The block stays allocated (It's the engine's heap and there's no safe way to hand it back from here); Only happens if the file vanished mid-load.
+        Log("[MOD] SYNC: Failed to read \"%s\"; Loading the original instead\n", modFile.string().c_str());
+        return g_OrigLoadFileSync(name, memType);
+    }
+
+    LogModLoad("MOD SYNC", NormalizePath(std::string(name)), modFile);
+    DrainAsyncQueue();
+    return buffer;
+}
+
+// -- Hook: sub_1400F29C0 (HD ring buffer enqueuer) -----------------------------
 static __int64 __fastcall Hook_RingEnqueue(__int64 a1) {
     __int64 result = g_OrigRingEnqueue(a1);
 
-    if (!g_RingSlotArrayAddress) return result; // Address failed to resolve at startup
+    if (!g_RingSlotArrayAddress || !g_HDParseAddress) return result; // Address failed to resolve at startup
 
     uint32_t  slotIdx = ((uint32_t)result - 1) & 0x3FF;
     auto*     slot    = reinterpret_cast<RingSlot*>(g_RingSlotArrayAddress + sizeof(RingSlot) * slotIdx);
 
-    auto* assetObj    = reinterpret_cast<HDAssetObj*>(slot->assetObjPtr);
+    // Two other engine systems share this ring with HDResolve and put something else at +80, Only HD asset slots use HDParse as their worker callback.
+    if (slot->parseCb != reinterpret_cast<void*>(g_HDParseAddress)) return result;
+
+    auto* assetObj = reinterpret_cast<HDAssetObj*>(slot->assetObjPtr);
     if (!assetObj) return result;
 
-    // DDS (0) | SRM (1) only for this release; Every other HD asset type (.track, .light, HD .drm, etc.) is left completely untouched. See the Release Scope at the top of the file.
-    // assetObj here comes from an active engine callback (Already trusted elsewhere in this hook) so a direct read is consistent with Hook_ModelProcessor/TextureProcessor.
-    if (assetObj->assetType != 0 && assetObj->assetType != 1) return result;
+    // DDS (0) | SRM (1) | LIGHT (2) | TRACK (3) - Everything HDResolve can produce.
+    if (assetObj->assetType < HD_DDS || assetObj->assetType > HD_TRACK) return result;
 
     char assetName[sizeof(HDAssetObj::name)] = {};
     if (!TryGetAssetName(assetObj, assetName, sizeof(assetName))) return result;
@@ -513,12 +742,8 @@ static __int64 __fastcall Hook_RingEnqueue(__int64 a1) {
     std::string modPathStr = modFile.string();
     LogModLoad("MOD HD", NormalizePath(std::string(assetName)), modFile);
 
-    // Get actual file size before opening: fs::file_size uses Win32 directly, No CRT involvement, Safe to call here.
-    // This is passed to TrySwapRingSlotFile so the buffer allocator (sub_1400F0310) receives the correct size and can set up its memory pool.
-    // Zeroing fileSize caused a NULL_CLASS_PTR_READ crash for large assets like .light files whose allocator takes a different code path.
-    std::error_code fsec;
-    uint64_t actualSize = (uint64_t)fs::file_size(modFile, fsec);
-    if (fsec || actualSize == 0) {
+    uint64_t actualSize = ModFileSize(modFile);
+    if (actualSize == 0) {
         Log("[MOD] Cannot determine file size for: \"%s\"\n", modPathStr.c_str());
         return result;
     }
@@ -529,50 +754,55 @@ static __int64 __fastcall Hook_RingEnqueue(__int64 a1) {
         return result;
     }
 
-    FILE* origFp = TrySwapRingSlotFile(slot, modFp, actualSize);
-    if (!origFp) { // Swap failed; Engine never received this handle so we close it. Use GameFclose to match the CRT that opened it (g_GameFopen).
+    FILE* origFp = nullptr;
+    bool  origWasEngineOwned = false;
+    if (!TrySwapRingSlotFile(slot, modFp, actualSize, &origFp, &origWasEngineOwned)) { // Swap failed; Engine never received this handle so we close it. Use GameFclose to match the CRT that opened it (g_GameFopen).
         GameFclose(modFp);
         Log("[MOD] Slot swap failed for: \"%s\"\n", assetName);
         return result;
     }
 
-    // Set parityFlag before worker wakes; Should cover all asset types.
-    TrySetParityFlag(assetObj);
+    // Loose (Non-archive) assets arrive with a handle HDResolve fopen()ed itself and flagged for closing; We just took that slot over so the engine will never close it, We do.
+    // The archive handle (fcloseFlag=0) is shared by every HD read and must stay open.
+    if (origWasEngineOwned && origFp && origFp != modFp) GameFclose(origFp);
+
+    // The worker hasn't been signalled for this slot yet (Dispatch happens on the next tick), So there's no race with the swap above.
+    MarkHDRedirected(assetObj, assetObj->seqLoadId);
     Log("[MOD] HD Slot %u | Swapped: \"%s\" -> \"%s\"\n", slotIdx, assetName, modPathStr.c_str());
-    RegisterSwap((__int64)assetObj, modFp);
     return result;
 }
 
 // -- Hook: common_fsopen<char> (Address resolved via pattern scan) -----------
 // Intercepts all internal fopen calls.
-// For the remastered pipeline: Never fires (Worker reads from archive FILE* directly).
-// For the original pipeline: Fires when Hook_OrigReadProcessor nulls the archive handle causing the engine to call fopen(slot->filename).
+// For the original pipeline: Fires when AsldProcess opens a request Hook_AsldEnqueue redirected (file == null -> fopen(request->fileName)).
+// Also catches any other relative fopen the engine does (e.g. HDResolve's loose-file fallback) so new loose files can be dropped into mods/ too.
 // We redirect the path to our mod file. Engine manages the FILE* lifecycle. All paths through here log when verbose so we can diagnose redirects.
+// NOTE: common_fsopen takes 3 arguments (name, mode, share flag); The share flag must be forwarded or the CRT receives whatever was left in r8.
 static thread_local char t_FsOpenRedirect[MAX_PATH * 2];
 
-static __int64 __fastcall Hook_FsOpen(char* FileName, void* Mode) {
-    if (!g_HooksReady) return g_OrigFsOpen(FileName, Mode);
-    if (!FileName || !*FileName) return g_OrigFsOpen(FileName, Mode);
+static FILE* __cdecl Hook_FsOpen(const char* FileName, const char* Mode, int ShFlag) {
+    if (!g_HooksReady) return g_OrigFsOpen(FileName, Mode, ShFlag);
+    if (!FileName || !*FileName) return g_OrigFsOpen(FileName, Mode, ShFlag);
 
     // Diagnostic: Log every fopen call. Gated behind FopenTrace=1 in INI because it fires for every save file, config file, etc. (Very noisy.)
     if (g_Config.fopenTrace) Log("[FOPEN TRACE] \"%s\"\n", FileName);
 
     fs::path modFile = FindModFile(FileName);
-    if (modFile.empty()) return g_OrigFsOpen(FileName, Mode);
+    if (modFile.empty()) return g_OrigFsOpen(FileName, Mode, ShFlag);
 
     std::string modPathStr = modFile.string();
     if (modPathStr.size() >= sizeof(t_FsOpenRedirect) - 1) {
         Log("[MOD] FsOpen path too long (%zu): \"%s\"\n", modPathStr.size(), modPathStr.c_str());
-        return g_OrigFsOpen(FileName, Mode);
+        return g_OrigFsOpen(FileName, Mode, ShFlag);
     }
 
     memcpy(t_FsOpenRedirect, modPathStr.c_str(), modPathStr.size() + 1);
     LogModLoad("MOD FOPEN", NormalizePath(std::string(FileName)), modFile);
-    Log("[MOD] FsOpen: \"%s\" -> \"%s\"\n", FileName, t_FsOpenRedirect);
-    return g_OrigFsOpen(t_FsOpenRedirect, Mode);
+    if (g_Config.verboseLogging) Log("[MOD] FsOpen: \"%s\" -> \"%s\"\n", FileName, t_FsOpenRedirect);
+    return g_OrigFsOpen(t_FsOpenRedirect, Mode, ShFlag);
 }
 
-// -- Hook: sub_1400F8090 (HD Asset Resolver) -----------------------------------
+// -- Hook: sub_1400FA530 (HD Asset Resolver) -----------------------------------
 // Pure passthrough and diagnostics only, No cache clearing.
 static __int64 __fastcall Hook_HDResolve(
     __int64 outputStruct, char* baseName, int assetType) {
@@ -580,11 +810,9 @@ static __int64 __fastcall Hook_HDResolve(
 
     if (!g_Config.verboseLogging || !baseName || !*baseName) return result;
 
-    // DDS/SRM only for this release (See "Release Scope" note at the top of the file)
-    // assetType 2 is LIGHT and type 3 (.X64.DRM) is a real engine recognized type but Hook_RingEnqueue no longer acts on it
-    // So we don't report a "hit" here either because doing so would falsely imply a replacement that won't actually happen.
-    static const char* extensions[] = { ".dds", ".srm", nullptr, nullptr };
-    const char* ext = (assetType >= 0 && assetType <= 3) ? extensions[assetType] : nullptr;
+    // The engine appends these itself before looking the asset up (HDResolve's switch on assetType).
+    static const char* extensions[] = { ".dds", ".srm", ".light", ".track" };
+    const char* ext = (assetType >= HD_DDS && assetType <= HD_TRACK) ? extensions[assetType] : nullptr;
     if (!ext) {
         if (g_Config.logAllFiles) Log("[TRACE HD] HDResolve: \"%s\" | Unhandled assetType: %d\n", baseName, assetType);
         return result;
@@ -595,82 +823,31 @@ static __int64 __fastcall Hook_HDResolve(
     if (!FindModFile(fullRelKey.c_str()).empty()) {
         __int64  assetPtr = TryReadOutputStructPtr(outputStruct);
         uint32_t seqId    = TryReadOutputStructSeqId(outputStruct);
-        Log("[MOD] HDResolve hit: \"%s\" | Asset Pointer: 0x%llX | seqID: %u\n",
-            fullRelKey.c_str(), (unsigned long long)assetPtr, seqId);
-        if (assetPtr) {
-            auto* obj = reinterpret_cast<HDAssetObj*>(assetPtr);
-            char  name[sizeof(HDAssetObj::name)] = {};
-            TryGetAssetName(obj, name, sizeof(name));
-            uint8_t parity = TryReadParityFlag(obj);
-            Log("[MOD] assetObj Name: \"%s\" | Parity: %d\n", name, (int)parity);
-        }
+        Log("[MOD] HDResolve hit: \"%s\" | Asset Pointer: 0x%llX | seqID: %u | From mod: %s\n",
+            fullRelKey.c_str(), (unsigned long long)assetPtr, seqId, (assetPtr && IsHDRedirected(reinterpret_cast<HDAssetObj*>(assetPtr))) ? "yes" : "no (cached from archive)");
     }
     else if (g_Config.logAllFiles) { Log("[TRACE HD] HDResolve: \"%s\" | Type: %d\n", baseName, assetType); }
     return result;
 }
 
-// -- Hook: sub_1400F7C10 (HD Model Processor) ---------------------------
-static __int64 __fastcall Hook_ModelProcessor(
-    __int64 fileBuffer, __int64 a2, int* assetObjRaw) {
-    if (assetObjRaw) {
-        auto*   obj    = reinterpret_cast<HDAssetObj*>(assetObjRaw);
-        uint8_t parity = TryReadParityFlag(obj);
-        bool isGeometry = (obj->assetType == 1); // SRM Only
+// -- Hook: sub_1400FA0B0 (HD Finalize, Main Thread) ----------------------------
+// Called on the tick after the worker finished HDParse, For every HD asset type (Previously named "ModelProcessor"; It isn't SRM-specific).
+// Diagnostics only: Reports whether the engine accepted a modded file. A rejected file (state 3) means the engine's parser didn't like it (Bad DDS FourCC, Wrong SRM magic, etc.)
+static __int64 __fastcall Hook_HDFinalize(__int64 fileBuffer, __int64 fileSize, HDAssetObj* assetObj) {
+    __int64 result = g_OrigHDFinalize(fileBuffer, fileSize, assetObj);
+    if (!assetObj) return result;
 
-        if (parity == 0 && isGeometry) {
-            char name[sizeof(HDAssetObj::name)] = {};
-            TryGetAssetName(obj, name, sizeof(name));
-            if (name[0] != '\0') {
-                fs::path modFile = FindModFile(name);
-                if (!modFile.empty()) {
-                    if (TrySetParityFlag(obj)) {
-                        Log("[MOD] parityFlag set for: %s\n", name);
-                        if (fileBuffer) {
-                            uint32_t magic = TryReadFileMagic(fileBuffer);
-                            // Log("[MOD] File Magic: 0x%08X (SRM=0x084D5253 | DDS=0x20534444)\n", magic);
-                        }
-                    }
-                    RemoveSwap((__int64)obj);
-                }
-            }
-        }
+    bool redirected = IsHDRedirected(assetObj);
+    if (!redirected && !(g_Config.verboseLogging && g_Config.logAllFiles)) return result;
 
-        if (g_Config.verboseLogging) {
-            char name[sizeof(HDAssetObj::name)] = {};
-            if (TryGetAssetName(obj, name, sizeof(name)))
-                if (strstr(name, ".srm")) Log("[PROCESSOR] \"%s\" | Parity: %d\n", name, (int)parity);
-        }
-    }
-    return g_OrigModelProcessor(fileBuffer, a2, assetObjRaw);
-}
+    char name[sizeof(HDAssetObj::name)] = {};
+    TryGetAssetName(assetObj, name, sizeof(name));
+    int32_t state = TryReadAssetState(assetObj);
 
-// -- Hook: sub_1400F79E0 (HD Texture Processor) --------------------------------
-static __int64 __fastcall Hook_TextureProcessor(
-    __int64 fileBuffer, __int64 a2, int* assetObjRaw) {
-    if (assetObjRaw) {
-        auto*   obj    = reinterpret_cast<HDAssetObj*>(assetObjRaw);
-        uint8_t parity = TryReadParityFlag(obj);
-        bool isTexture = (obj->assetType == 0);
-
-        if (parity == 0 && isTexture) {
-            char name[sizeof(HDAssetObj::name)] = {};
-            TryGetAssetName(obj, name, sizeof(name));
-            if (name[0] != '\0') {
-                fs::path modFile = FindModFile(name);
-                if (!modFile.empty()) {
-                    if (TrySetParityFlag(obj)) Log("[MOD] parityFlag set (TEX) for: \"%s\"\n", name);
-                    RemoveSwap((__int64)obj);
-                }
-            }
-        }
-
-        if (g_Config.verboseLogging) {
-            char name[sizeof(HDAssetObj::name)] = {};
-            if (TryGetAssetName(obj, name, sizeof(name)))
-                if (strstr(name, ".dds")) Log("[PROCESSOR TEX] \"%s\" | Parity: %d\n", name, (int)parity);
-        }
-    }
-    return g_OrigTextureProcessor(fileBuffer, a2, assetObjRaw);
+    if (!redirected) Log("[PROCESSOR] \"%s\" | State: %d\n", name, state);
+    else if (state == HD_READY) Log("[MOD] HD Ready: \"%s\" (%lld bytes)\n", name, (long long)fileSize);
+    else Log("[MOD] HD REJECTED by the engine: \"%s\" | State: %d (Check that the modded file is valid for its format)\n", name, state);
+    return result;
 }
 
 // -- Hook: sub_1401726B0 (Skin Change / Hot Reload) ----------------------------
@@ -693,46 +870,55 @@ static __int64 __fastcall Hook_CharInit(__int64 a1, __int64 a2, __int64 a3) {
 // So a game update that merely relocates code doesn't break the loader. (Bytes that vary across builds (RIP relative call/lea/mov operands) are wildcarded with "??")
 // All patterns below were verified unique within .text on game version 1.0.7 via IDA.
 namespace Patterns {
-    constexpr const char* LoadEnqueue       = "40 57 48 83 EC 70 45 33 DB 48 8D 05 ?? ?? ?? ?? 48 8B F9 45 8B D3 48 8D 0D ?? ?? ?? ?? 0F 1F 00";
-    constexpr const char* OrigReadProcessor = "48 89 5C 24 20 55 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B 1D ?? ?? ?? ?? 4C 8D 25 ?? ?? ?? ?? 48 89 74 24 68";
-    constexpr const char* HDResolve         = "44 89 44 24 18 55 53 57 41 54 48 8D AC 24 68 FF FF FF 48 81 EC 98 01 00 00 48 8B F9 48 8D 4C 24 70 48 2B CA";
-    constexpr const char* ModelProcessor    = "48 89 5C 24 08 4C 89 44 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 60 41 8B 00 33 DB 49 8B F0 48 8B E9 41 BD 03 00 00 00";
-    constexpr const char* TextureProcessor  = "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 50 41 8B 00 49 8B F8 48 8B EA 48 8B F1 85 C0";
-    constexpr const char* RingEnqueue       = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 8B 35 ?? ?? ?? ?? 48 8B D9 8B C6 33 D2 25 FF 03 00 00 41 B8 B0 00 00 00 48 69 F8 B0 00 00 00";
-    constexpr const char* SkinChange        = "48 83 EC 28 48 89 7C 24 20 48 8B F9 E8 ?? ?? ?? ?? 85 C0 74 4D 48 8D 15 ?? ?? ?? ?? 41 B8 B2 00 00 00";
-    constexpr const char* CharInit          = "40 55 56 57 48 81 EC 70 02 00 00 49 8B E8 48 8B F2 48 8B F9 E8 ?? ?? ?? ?? 48 85 FF 75 13";
-    constexpr const char* FsOpen            = "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 30 41 8B F0 48 8B DA 48 8B F9 48 85 C9 75 22";
+    // Original pipeline
+    constexpr const char* AsldEnqueue  = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 8B 05 ?? ?? ?? ?? 4D 8B D9 8B 6C 24 40 49 8B D8 4C 8B 74 24 30 48 8B FA 48 8B F1";
+    constexpr const char* AsldCancel   = "40 57 4C 8B 15 ?? ?? ?? ?? 48 8B F9 4D 85 D2 0F 84 ?? ?? ?? ?? 44 8B 5C 24 38 48 89 5C 24 10 48 8B 5C 24 30";
+    constexpr const char* AsldProcess  = "48 89 5C 24 20 55 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B 1D ?? ?? ?? ?? 4C 8D 25 ?? ?? ?? ?? 48 89 74 24 68"; // Not hooked; Called to drain the queue
+    constexpr const char* SyncRead     = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B EA 48 8B D9 48 8B D1 49 8B F1 48 8D 0D ?? ?? ?? ?? 49 8B F8 E8 ?? ?? ?? ?? 48 85 FF 7F 03";
+    constexpr const char* LoadFileSync = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 20 57 48 83 EC 30 0F B6 EA 48 8B F1 48 8B D1 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 45 33 C9 40 0F B6 D5 48 8B 38 48 81 C7 FF 07 00 00";
+    constexpr const char* FsOpen       = "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 30 41 8B F0 48 8B DA 48 8B F9 48 85 C9 75 22";
+
+    // Remaster pipeline
+    constexpr const char* HDResolve    = "44 89 44 24 18 55 53 57 41 54 48 8D AC 24 68 FF FF FF 48 81 EC 98 01 00 00 48 8B F9 48 8D 4C 24 70 48 2B CA";
+    constexpr const char* HDFinalize   = "48 89 5C 24 08 4C 89 44 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 60 41 8B 00 33 DB 49 8B F0 48 8B E9 41 BD 03 00 00 00";
+    constexpr const char* HDParse      = "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 50 41 8B 00 49 8B F8 48 8B EA 48 8B F1 85 C0"; // Not hooked; Identifies HD ring slots
+    constexpr const char* RingEnqueue  = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 8B 35 ?? ?? ?? ?? 48 8B D9 8B C6 33 D2 25 FF 03 00 00 41 B8 B0 00 00 00 48 69 F8 B0 00 00 00";
+    constexpr const char* SkinChange   = "48 83 EC 28 48 89 7C 24 20 48 8B F9 E8 ?? ?? ?? ?? 85 C0 74 4D 48 8D 15 ?? ?? ?? ?? 41 B8 B2 00 00 00";
+    constexpr const char* CharInit     = "40 55 56 57 48 81 EC 70 02 00 00 49 8B E8 48 8B F2 48 8B F9 E8 ?? ?? ?? ?? 48 85 FF 75 13";
 
     // fopen; Tiny CRT stub that sets the "text mode" flag and tail-jumps into common_fsopen (FsOpen above).
     // Short but the immediate (0x40) followed by an unconditional jmp is an uncommon enough combo to scan for reliably.
     constexpr const char* GameFopen = "41 B8 40 00 00 00 E9 ?? ?? ?? ??";
 
-    // fclose; Statically-linked CRT function. Its prologue (push/mov-frame/sub-rsp/zero-locals) is byte-identical to several sibling file functions (ftell, ftelli64, etc.)
-    // And even deep interior anchors like the "and [rcx+3A8h], 0FFFFFFFDh" near the end weren't unique enough to scan for reliably; Every attempt kept matching more than 2 locations so I kept it as a hardcoded RVA.
-    constexpr uintptr_t GameFcloseRVA = 0x46FEA8;
+    // fclose; Statically-linked CRT function whose prologue is byte-identical to several sibling file functions (ftell, ftelli64, etc.) so it can't be scanned for directly.
+    // It's read from AsldProcess' "call fclose" instead (DataOffsets::GameFcloseCallOffset) and checked against this prologue; The RVA is the 1.0.7 fallback.
+    constexpr const char*  GameFclosePrologue = "48 89 5C 24 08 48 89 7C 24 10 55 48 8B EC 48 83 EC 60";
+    constexpr uintptr_t    GameFcloseRVA      = 0x46FEA8;
 }
 
 // -- Data Address Offsets ------------------------------------------------------
-// These five globals are arrays/pointers and not functions so they can't be pattern-scanned on their own.
-// Instead each is read as a RIP-relative operand at a fixed byte offset *inside* a function already located above via pattern scan.
-// This only holds as long as the compiler keeps emitting the same instruction at the same relative position inside that function.
+// These globals/helpers are read as a RIP-relative operand at a fixed byte offset *inside* a function already located above via pattern scan.
+// This only holds as long as the compiler keeps emitting the same instruction at the same relative position inside that function, So each one's opcode bytes are checked first.
 namespace DataOffsets {
-    // LoadEnqueue +0x82: 48 8D 05 ?? ?? ?? ??  (lea rax, OriginalSlot[])
-    constexpr uintptr_t OriginalSlotArrayOffset = 0x82;
-    // RingEnqueue +0x2E: 48 8D 05 ?? ?? ?? ??  (lea rax, RingSlot[])
-    constexpr uintptr_t RingSlotArrayOffset     = 0x2E;
-    // HDResolve   +0x244: 48 8B 05 ?? ?? ?? ?? (mov rax, cs:CacheArr)
-    constexpr uintptr_t CacheArrOffset          = 0x244;
-    // HDResolve   +0x33C: 4C 8B 05 ?? ?? ?? ?? (mov r8,  cs:CacheB listHead)
-    constexpr uintptr_t CacheBListHeadOffset    = 0x33C;
-    // HDResolve   +0x405: FF 05 ?? ?? ?? ??    (inc      cs:fileCount)
-    constexpr uintptr_t FileCountOffset         = 0x405;
+    struct RipOperand { uintptr_t offset; const char* opcode; int instrLen; int dispOffset; };
+
+    constexpr RipOperand RingSlotArray   = { 0x2E,  "48 8D 05", 7, 3 }; // RingEnqueue  +0x2E : lea rax, RingSlot[]
+    constexpr RipOperand CacheArr        = { 0x244, "48 8B 05", 7, 3 }; // HDResolve    +0x244: mov rax, cs:CacheArr
+    constexpr RipOperand CacheBListHead  = { 0x33C, "4C 8B 05", 7, 3 }; // HDResolve    +0x33C: mov r8,  cs:CacheB listHead
+    constexpr RipOperand HDFileCount     = { 0x154, "8B 1D",    6, 2 }; // HDResolve    +0x154: mov ebx, cs:bigfilehd.dat fileCount (Not +0x405 "inc"; That one counts allocated asset objects)
+    constexpr RipOperand AsldListHead    = { 0x16,  "48 8B 05", 7, 3 }; // AsldEnqueue  +0x16 : mov rax, cs:AsldListHead
+    constexpr RipOperand Bigfile         = { 0x20,  "48 8D 0D", 7, 3 }; // SyncRead     +0x20 : lea rcx, bigfile.x64.dat descriptor
+    constexpr RipOperand BigfileLookup   = { 0x2A,  "E8",       5, 1 }; // SyncRead     +0x2A : call BigfileLookup
+    constexpr RipOperand ArchiveFile     = { 0x47,  "4C 8B 15", 7, 3 }; // SyncRead     +0x47 : mov r10, cs:bigfile.x64.dat FILE*
+    constexpr RipOperand AsyncError      = { 0x13A, "83 3D",    7, 2 }; // SyncRead     +0x13A: cmp cs:asyncError, 0
+    constexpr RipOperand EngineAlloc     = { 0x44,  "E8",       5, 1 }; // LoadFileSync +0x44 : call EngineAlloc
+    constexpr RipOperand GameFcloseCall  = { 0x31F, "E8",       5, 1 }; // AsldProcess  +0x31F: call fclose
 }
 
 // -- Pipeline Toggle ------------------------------------------------------
-// Original Pipeline (LoadEnqueue/OrigReadProcessor/FsOpen redirection for .x64.DRM/.x64.VRM/.SMF/etc.) is disabled due to incomplete reversing and crashing under real use.
-// However if you want to enable it anyway just flip this back to true.
-constexpr bool kOriginalPipelineEnabled = false;
+// Original Pipeline (AsldEnqueue/AsldCancel/SyncRead/LoadFileSync/FsOpen redirection for .x64.DRM/.x64.VRM/.SMF/etc.)
+// Flip this to false to only replace Remastered assets.
+constexpr bool kOriginalPipelineEnabled = true;
 
 // -- Hook Installation Helpers --------------------------------------------------
 // Resolves a pattern within the already-located .text section and logs the result.
@@ -745,6 +931,19 @@ static uintptr_t ResolvePattern(uintptr_t textBase, size_t textSize, const char*
     }
     Log("[DefianceRMLoader] %-20s Pattern Matched at RVA: 0x%zX\n", name, address - exeBase);
     return address;
+}
+
+// Reads a RIP-relative operand inside funcAddr after confirming the instruction there is the one we expect. Returns 0 (and logs) on mismatch.
+static uintptr_t ResolveRipOperand(uintptr_t funcAddr, const DataOffsets::RipOperand& op, const char* name, uintptr_t exeBase) {
+    if (!funcAddr) return 0;
+    uintptr_t instr = funcAddr + op.offset;
+    if (!PatternScanner::MatchesAt(instr, op.opcode)) {
+        Log("[DefianceRMLoader] OPCODE MISMATCH: %-20s (Expected %s at +0x%zX; Game update likely changed this function)\n", name, op.opcode, op.offset);
+        return 0;
+    }
+    uintptr_t target = PatternScanner::ReadRIPRelative(instr, op.instrLen, op.dispOffset);
+    Log("[DefianceRMLoader] %-20s at RVA: 0x%zX\n", name, target - exeBase);
+    return target;
 }
 
 static bool CreateHookAtAddress(uintptr_t addr, uintptr_t exeBase, LPVOID hookFn, LPVOID* origOut, const char* name) {
@@ -772,7 +971,8 @@ bool HooksInstall() {
         fs::create_directory(g_ModsDir, ec);
     }
 
-    InitializeCriticalSection(&g_SwapLock);
+    InitializeCriticalSection(&g_HDLock);
+    InitializeCriticalSection(&g_AsldLock);
 
     Log("[DefianceRMLoader] Game dir  : %ls\n", g_GameDir.wstring().c_str());
     Log("[DefianceRMLoader] Mods dir  : %ls\n", g_ModsDir.wstring().c_str());
@@ -796,58 +996,76 @@ bool HooksInstall() {
     // -- Resolve all hooked function addresses via byte pattern scan ---------
     auto scanStart = std::chrono::high_resolution_clock::now();
 
-    uintptr_t loadEnqueueAddress       = 0;
-    uintptr_t origReadProcessorAddress = 0;
-    uintptr_t fsOpenAddress            = 0;
+    uintptr_t asldEnqueueAddress  = 0;
+    uintptr_t asldCancelAddress   = 0;
+    uintptr_t syncReadAddress     = 0;
+    uintptr_t loadFileSyncAddress = 0;
+    uintptr_t fsOpenAddress       = 0;
     if (kOriginalPipelineEnabled) {
-        loadEnqueueAddress            = ResolvePattern(textBase, textSize, Patterns::LoadEnqueue,       "LoadEnqueue",       exeBase);
-        origReadProcessorAddress      = ResolvePattern(textBase, textSize, Patterns::OrigReadProcessor, "OrigReadProcessor", exeBase);
-        fsOpenAddress                 = ResolvePattern(textBase, textSize, Patterns::FsOpen,            "FsOpen(common)",    exeBase);
+        asldEnqueueAddress  = ResolvePattern(textBase, textSize, Patterns::AsldEnqueue,  "AsldEnqueue",    exeBase);
+        asldCancelAddress   = ResolvePattern(textBase, textSize, Patterns::AsldCancel,   "AsldCancel",     exeBase);
+        syncReadAddress     = ResolvePattern(textBase, textSize, Patterns::SyncRead,     "SyncRead",       exeBase);
+        loadFileSyncAddress = ResolvePattern(textBase, textSize, Patterns::LoadFileSync, "LoadFileSync",   exeBase);
+        fsOpenAddress       = ResolvePattern(textBase, textSize, Patterns::FsOpen,       "FsOpen(common)", exeBase);
     } else { Log("[DefianceRMLoader] Original Pipeline is disabled in this loader build, Only Remastered assets will be replaced!\n"); }
 
-    uintptr_t hdResolveAddress        = ResolvePattern(textBase, textSize, Patterns::HDResolve,        "HDResolve",        exeBase);
-    uintptr_t modelProcessorAddress   = ResolvePattern(textBase, textSize, Patterns::ModelProcessor,   "ModelProcessor",   exeBase);
-    uintptr_t textureProcessorAddress = ResolvePattern(textBase, textSize, Patterns::TextureProcessor, "TextureProcessor", exeBase);
-    uintptr_t ringEnqueueAddress      = ResolvePattern(textBase, textSize, Patterns::RingEnqueue,      "RingEnqueue",      exeBase);
-    uintptr_t skinChangeAddress       = ResolvePattern(textBase, textSize, Patterns::SkinChange,       "SkinChange",       exeBase);
-    uintptr_t charInitAddress         = ResolvePattern(textBase, textSize, Patterns::CharInit,         "CharInit",         exeBase);
-    uintptr_t gameFopenAddress        = ResolvePattern(textBase, textSize, Patterns::GameFopen,        "GameFopen(fopen)", exeBase);
+    uintptr_t asldProcessAddress = ResolvePattern(textBase, textSize, Patterns::AsldProcess,  "AsldProcess",      exeBase); // Also needed for fclose
+    uintptr_t hdResolveAddress   = ResolvePattern(textBase, textSize, Patterns::HDResolve,    "HDResolve",        exeBase);
+    uintptr_t hdFinalizeAddress  = ResolvePattern(textBase, textSize, Patterns::HDFinalize,   "HDFinalize",       exeBase);
+    uintptr_t hdParseAddress     = ResolvePattern(textBase, textSize, Patterns::HDParse,      "HDParse",          exeBase);
+    uintptr_t ringEnqueueAddress = ResolvePattern(textBase, textSize, Patterns::RingEnqueue,  "RingEnqueue",      exeBase);
+    uintptr_t skinChangeAddress  = ResolvePattern(textBase, textSize, Patterns::SkinChange,   "SkinChange",       exeBase);
+    uintptr_t charInitAddress    = ResolvePattern(textBase, textSize, Patterns::CharInit,     "CharInit",         exeBase);
+    uintptr_t gameFopenAddress   = ResolvePattern(textBase, textSize, Patterns::GameFopen,    "GameFopen(fopen)", exeBase);
 
     auto scanEnd = std::chrono::high_resolution_clock::now();
     Log("[DefianceRMLoader] Pattern scan completed in %lld ms\n", (long long)std::chrono::duration_cast<std::chrono::milliseconds>(scanEnd - scanStart).count());
 
-    bool ok = hdResolveAddress && modelProcessorAddress && textureProcessorAddress && ringEnqueueAddress && skinChangeAddress && charInitAddress && gameFopenAddress;
-    if (kOriginalPipelineEnabled) { ok = ok && loadEnqueueAddress && origReadProcessorAddress && fsOpenAddress; }
+    bool ok = hdResolveAddress && hdFinalizeAddress && hdParseAddress && ringEnqueueAddress && skinChangeAddress && charInitAddress && gameFopenAddress;
+    if (kOriginalPipelineEnabled) { ok = ok && asldEnqueueAddress && asldCancelAddress && asldProcessAddress && syncReadAddress && loadFileSyncAddress && fsOpenAddress; }
 
     if (!ok) {
         Log("[DefianceRMLoader] One or more required patterns failed to resolve; Aborting hook installation!\n");
         return false;
     }
 
-    // GameFclose: No reliable signature exists (See Patterns::GameFcloseRVA comment above) so it's kept as a hardcoded RVA.
-    uintptr_t gameFcloseAddr = exeBase + Patterns::GameFcloseRVA;
+    // -- fopen / fclose -------------------------------------------------------
+    // fclose is read from AsldProcess' "call fclose" and must start with fclose's prologue; Otherwise fall back to the 1.0.7 RVA (See Patterns::GameFcloseRVA).
+    uintptr_t gameFcloseAddr = ResolveRipOperand(asldProcessAddress, DataOffsets::GameFcloseCall, "GameFclose(fclose)", exeBase);
+    if (!gameFcloseAddr || !PatternScanner::MatchesAt(gameFcloseAddr, Patterns::GameFclosePrologue)) {
+        gameFcloseAddr = exeBase + Patterns::GameFcloseRVA;
+        Log("[DefianceRMLoader] GameFclose: Using the hardcoded 1.0.7 RVA 0x%zX\n", Patterns::GameFcloseRVA);
+    }
 
     g_GameFopen  = reinterpret_cast<PFN_GameFopen>(gameFopenAddress);
     g_GameFclose = reinterpret_cast<PFN_GameFclose>(gameFcloseAddr);
-    Log("[DefianceRMLoader] g_GameFopen resolved at RVA: 0x%zX\n", gameFopenAddress - exeBase);
-    Log("[DefianceRMLoader] g_GameFclose resolved at RVA: 0x%zX\n", Patterns::GameFcloseRVA);
+    Log("[DefianceRMLoader] g_GameFopen resolved at RVA: 0x%zX\n",  gameFopenAddress - exeBase);
+    Log("[DefianceRMLoader] g_GameFclose resolved at RVA: 0x%zX\n", gameFcloseAddr - exeBase);
 
     // -- Derive data addresses from RIP-relative operands ---------------------
     // See DataOffsets:: above for where each offset/instruction-length pair comes from.
-    // OriginalSlot array is only needed by Hook_LoadEnqueue so it's skipped entirely while the original pipeline is disabled because nothing reads it.
-    if (kOriginalPipelineEnabled) {
-        g_OriginalSlotArrayAddress = PatternScanner::ReadRIPRelative(loadEnqueueAddress + DataOffsets::OriginalSlotArrayOffset, 7, 3);
-        Log("[DefianceRMLoader] OriginalSlot Array at RVA: 0x%zX\n", g_OriginalSlotArrayAddress - exeBase);
-    }
-    g_RingSlotArrayAddress  = PatternScanner::ReadRIPRelative(ringEnqueueAddress + DataOffsets::RingSlotArrayOffset,  7, 3);
-    g_CacheArrAddress       = PatternScanner::ReadRIPRelative(hdResolveAddress   + DataOffsets::CacheArrOffset,       7, 3);
-    g_CacheBListHeadAddress = PatternScanner::ReadRIPRelative(hdResolveAddress   + DataOffsets::CacheBListHeadOffset, 7, 3);
-    g_FileCountAddress      = PatternScanner::ReadRIPRelative(hdResolveAddress   + DataOffsets::FileCountOffset,      6, 2);
+    g_HDParseAddress        = hdParseAddress;
+    g_RingSlotArrayAddress  = ResolveRipOperand(ringEnqueueAddress, DataOffsets::RingSlotArray,  "RingSlot Array",   exeBase);
+    g_CacheArrAddress       = ResolveRipOperand(hdResolveAddress,   DataOffsets::CacheArr,       "CacheArr Pointer", exeBase);
+    g_CacheBListHeadAddress = ResolveRipOperand(hdResolveAddress,   DataOffsets::CacheBListHead, "CacheB listHead",  exeBase);
+    g_HDFileCountAddress    = ResolveRipOperand(hdResolveAddress,   DataOffsets::HDFileCount,    "HD File Count",    exeBase);
 
-    Log("[DefianceRMLoader] RingSlot Array at RVA: 0x%zX\n",   g_RingSlotArrayAddress  - exeBase);
-    Log("[DefianceRMLoader] CacheArr Pointer at RVA: 0x%zX\n", g_CacheArrAddress       - exeBase);
-    Log("[DefianceRMLoader] CacheB listHead at RVA: 0x%zX\n",  g_CacheBListHeadAddress - exeBase);
-    Log("[DefianceRMLoader] File Count at RVA: 0x%zX\n",       g_FileCountAddress      - exeBase);
+    if (kOriginalPipelineEnabled) {
+        g_AsldListHeadAddress = ResolveRipOperand(asldEnqueueAddress,  DataOffsets::AsldListHead,  "ASLD Queue Head",  exeBase);
+        g_BigfileAddress      = ResolveRipOperand(syncReadAddress,     DataOffsets::Bigfile,       "Bigfile",          exeBase);
+        g_ArchiveFileAddress  = ResolveRipOperand(syncReadAddress,     DataOffsets::ArchiveFile,   "Bigfile FILE*",    exeBase);
+        g_AsyncErrorAddress   = ResolveRipOperand(syncReadAddress,     DataOffsets::AsyncError,    "Async Error Flag", exeBase);
+        g_BigfileLookup       = reinterpret_cast<PFN_BigfileLookup>(ResolveRipOperand(syncReadAddress,     DataOffsets::BigfileLookup, "BigfileLookup", exeBase));
+        g_EngineAlloc         = reinterpret_cast<PFN_EngineAlloc>  (ResolveRipOperand(loadFileSyncAddress, DataOffsets::EngineAlloc,   "EngineAlloc",   exeBase));
+        g_AsldProcess         = reinterpret_cast<PFN_AsldProcess>(asldProcessAddress);
+
+        if (!g_AsldListHeadAddress || !g_BigfileAddress || !g_ArchiveFileAddress || !g_AsyncErrorAddress || !g_BigfileLookup || !g_EngineAlloc) {
+            Log("[DefianceRMLoader] Original pipeline data failed to resolve; Aborting hook installation!\n");
+            return false;
+        }
+    }
+
+    if (!g_RingSlotArrayAddress) Log("[DefianceRMLoader] RingSlot Array failed to resolve; Remastered assets won't be replaced!\n");
 
     bool hooksOk = true;
 
@@ -862,16 +1080,17 @@ bool HooksInstall() {
 
     // -- Game pipeline hooks (pattern-resolved addresses) ---------------------
     if (kOriginalPipelineEnabled) {
-        hooksOk &= CreateHookAtAddress(loadEnqueueAddress,       exeBase, &Hook_LoadEnqueue,       reinterpret_cast<LPVOID*>(&g_OrigLoadEnqueue),       "LoadEnqueue");
-        hooksOk &= CreateHookAtAddress(origReadProcessorAddress, exeBase, &Hook_OrigReadProcessor, reinterpret_cast<LPVOID*>(&g_OrigOrigReadProcessor), "OrigReadProcessor");
-        hooksOk &= CreateHookAtAddress(fsOpenAddress,            exeBase, &Hook_FsOpen,            reinterpret_cast<LPVOID*>(&g_OrigFsOpen),            "FsOpen(common)");
+        hooksOk &= CreateHookAtAddress(asldEnqueueAddress,  exeBase, &Hook_AsldEnqueue,  reinterpret_cast<LPVOID*>(&g_OrigAsldEnqueue),  "AsldEnqueue");
+        hooksOk &= CreateHookAtAddress(asldCancelAddress,   exeBase, &Hook_AsldCancel,   reinterpret_cast<LPVOID*>(&g_OrigAsldCancel),   "AsldCancel");
+        hooksOk &= CreateHookAtAddress(syncReadAddress,     exeBase, &Hook_SyncRead,     reinterpret_cast<LPVOID*>(&g_OrigSyncRead),     "SyncRead");
+        hooksOk &= CreateHookAtAddress(loadFileSyncAddress, exeBase, &Hook_LoadFileSync, reinterpret_cast<LPVOID*>(&g_OrigLoadFileSync), "LoadFileSync");
+        hooksOk &= CreateHookAtAddress(fsOpenAddress,       exeBase, &Hook_FsOpen,       reinterpret_cast<LPVOID*>(&g_OrigFsOpen),       "FsOpen(common)");
     }
-    hooksOk &= CreateHookAtAddress(hdResolveAddress,             exeBase, &Hook_HDResolve,         reinterpret_cast<LPVOID*>(&g_OrigHDResolve),         "HDResolve");
-    hooksOk &= CreateHookAtAddress(modelProcessorAddress,        exeBase, &Hook_ModelProcessor,    reinterpret_cast<LPVOID*>(&g_OrigModelProcessor),    "ModelProcessor");
-    hooksOk &= CreateHookAtAddress(textureProcessorAddress,      exeBase, &Hook_TextureProcessor,  reinterpret_cast<LPVOID*>(&g_OrigTextureProcessor),  "TextureProcessor");
-    hooksOk &= CreateHookAtAddress(ringEnqueueAddress,           exeBase, &Hook_RingEnqueue,       reinterpret_cast<LPVOID*>(&g_OrigRingEnqueue),       "RingEnqueue");
-    hooksOk &= CreateHookAtAddress(skinChangeAddress,            exeBase, &Hook_SkinChange,        reinterpret_cast<LPVOID*>(&g_OrigSkinChange),        "SkinChange");
-    hooksOk &= CreateHookAtAddress(charInitAddress,              exeBase, &Hook_CharInit,          reinterpret_cast<LPVOID*>(&g_OrigCharInit),          "CharInit");
+    hooksOk &= CreateHookAtAddress(hdResolveAddress,   exeBase, &Hook_HDResolve,   reinterpret_cast<LPVOID*>(&g_OrigHDResolve),   "HDResolve");
+    hooksOk &= CreateHookAtAddress(hdFinalizeAddress,  exeBase, &Hook_HDFinalize,  reinterpret_cast<LPVOID*>(&g_OrigHDFinalize),  "HDFinalize");
+    hooksOk &= CreateHookAtAddress(ringEnqueueAddress, exeBase, &Hook_RingEnqueue, reinterpret_cast<LPVOID*>(&g_OrigRingEnqueue), "RingEnqueue");
+    hooksOk &= CreateHookAtAddress(skinChangeAddress,  exeBase, &Hook_SkinChange,  reinterpret_cast<LPVOID*>(&g_OrigSkinChange),  "SkinChange");
+    hooksOk &= CreateHookAtAddress(charInitAddress,    exeBase, &Hook_CharInit,    reinterpret_cast<LPVOID*>(&g_OrigCharInit),    "CharInit");
 
     if (!hooksOk) {
         Log("[DefianceRMLoader] One or more hooks failed!\n");
@@ -894,15 +1113,23 @@ void HooksUninstall() {
     g_HooksReady = false;
     MH_DisableHook(MH_ALL_HOOKS);
     MH_Uninitialize();
-    DeleteCriticalSection(&g_SwapLock);
+    DeleteCriticalSection(&g_HDLock);
+    DeleteCriticalSection(&g_AsldLock);
 
     // Reset resolved addresses so a future reinstall (if ever supported) doesn't operate on stale pointers from a previous game session.
-    g_OriginalSlotArrayAddress = 0;
-    g_RingSlotArrayAddress     = 0;
-    g_CacheArrAddress          = 0;
-    g_CacheBListHeadAddress    = 0;
-    g_FileCountAddress         = 0;
-    g_GameFopen                = nullptr;
-    g_GameFclose               = nullptr;
+    g_RingSlotArrayAddress  = 0;
+    g_CacheArrAddress       = 0;
+    g_CacheBListHeadAddress = 0;
+    g_HDFileCountAddress    = 0;
+    g_AsldListHeadAddress   = 0;
+    g_AsyncErrorAddress     = 0;
+    g_BigfileAddress        = 0;
+    g_ArchiveFileAddress    = 0;
+    g_HDParseAddress        = 0;
+    g_GameFopen             = nullptr;
+    g_GameFclose            = nullptr;
+    g_BigfileLookup         = nullptr;
+    g_EngineAlloc           = nullptr;
+    g_AsldProcess           = nullptr;
 }
 // ------------------------------------------------------------------------------
